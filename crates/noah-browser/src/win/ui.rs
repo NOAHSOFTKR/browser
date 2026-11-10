@@ -406,8 +406,9 @@ impl Controls {
     }
 
     pub fn tab_strip_select(&self, index: Option<usize>) {
-        let value = index.map_or(usize::MAX, |i| i); // -1 = 선택 없음
-                                                     // SAFETY: 단순 컨트롤 메시지.
+        // usize::MAX(-1) = 선택 없음
+        let value = index.unwrap_or(usize::MAX);
+        // SAFETY: 단순 컨트롤 메시지.
         unsafe {
             SendMessageW(self.tab_strip, TCM_SETCURSEL, Some(WPARAM(value)), None);
         }
