@@ -1,0 +1,100 @@
+# 진행 현황과 로드맵
+
+## Phase 1 검증 현황
+
+개발 환경은 Linux 컨테이너이며 Windows 실행 환경이 없다. 따라서 아래처럼 구분한다.
+
+| 항목 | 상태 | 방법 |
+|---|---|---|
+| Core 단위 테스트 (상태 머신, 탭 관리, 주소 해석, 메모리 집계, 프로필 경로) | ✅ 통과 (38개) | `cargo test --workspace` (Linux) |
+| 단축키 매핑 테스트 | ✅ 통과 (3개) | 같음 |
+| Windows MSVC 타깃 컴파일 + clippy | ✅ 경고 없음 | `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` |
+| Windows GNU 타깃 링크 (실행 파일 생성) | ✅ PE32+ GUI 실행 파일 생성 | `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64) |
+| MSVC 링크 (정적 WebView2 로더, 매니페스트 포함) | ⏳ CI(windows-latest)에서 확인 | `.github/workflows/ci.yml` |
+| 실제 실행: 창 생성, WebView2 초기화, 탐색, 탭, 단축키, 메모리 표시, 종료 정리 | ❌ **미검증** | Windows 에서 수동 확인 필요 |
+| DPI 변경, 최소화/복원, Segoe MDL2 Assets 미설치 시 대체 글리프 | ❌ **미검증** | |
+| 샌드박스 렌더러 프로세스의 메모리 조회 권한 | ❌ **미검증** | 실패 시 "측정 실패 N" 으로 표시됨 |
+
+### Windows 수동 확인 체크리스트
+
+1. `noah-browser.exe` 실행 → 빈 탭, 주소창 포커스
+2. `example.com` 입력 + Enter → `https://example.com` 로드, 탭 제목/창 제목 갱신
+3. 검색어 입력 → 검색 결과, `javascript:alert(1)` 입력 → 상태 표시줄에 차단 메시지
+4. `Ctrl+T` × 3, `Ctrl+Tab`, `Ctrl+1`, `Ctrl+Shift+PgDn`, `Ctrl+W` 동작 (페이지 포커스/주소창 포커스 각각)
+5. 링크 클릭 후 뒤로/앞으로 버튼 활성화와 동작, 로딩 중 새로고침 버튼이 중지로 바뀌는지
+6. `target="_blank"` 링크 → 새 탭, 스크립트 팝업 → 차단 메시지
+7. 상태 표시줄 메모리 표시가 5초마다 갱신되고, 작업 관리자의 WebView2 프로세스와 대략 일치하는지
+8. 다른 DPI 모니터로 창 이동, 최소화/복원
+9. 창 닫기 후 `msedgewebview2.exe` 프로세스가 남지 않는지, 로그에 "자원 정리 완료" 기록
+
+## 알려진 문제 / 제한
+
+- 탭 드래그 재정렬, 탭 가운데 클릭 닫기, 버튼 툴팁 없음 (단축키로 대체)
+- 버튼 텍스트가 아이콘 글리프라 화면 낭독기에서 의미 있는 이름이 읽히지 않음 (접근성 개선 필요)
+- 새 창 요청을 새 탭으로 처리하므로 `window.open()` 은 `null` 을 반환한다 → `window.opener` 를 쓰는 OAuth 팝업 흐름이 동작하지 않을 수 있음.
+  사용자 조작 없는 팝업은 차단한다 (보수적 기본값).
+- `Ctrl+클릭` 으로 연 링크도 즉시 활성화된다 (백그라운드 열기 미지원)
+- 창이 다시 활성화되면 주소창에 있던 포커스가 페이지로 이동한다
+- WebView2 브라우저 프로세스가 종료되면 상태 표시줄 안내만 하고 자동 복구하지 않음 (Phase 4)
+- 권한 요청(카메라/위치 등), 다운로드, 인증서 오류 화면은 WebView2 기본 UI 를 그대로 사용
+- 설정 화면 없음: 검색 엔진은 코드 상수(`DEFAULT_SEARCH_TEMPLATE`)
+- 창을 닫을 때 입력 중인 폼이 있어도 확인하지 않음
+- GNU 빌드는 `WebView2Loader.dll` 동반 배포 필요, 클래식 컨트롤 스타일
+
+## Phase 2 — 메모리 관리 (다음 작업)
+
+1. **절전/재개 연결**
+   - `EngineAction::Suspend` → `WebViewTab::try_suspend()` 호출, 결과가 실패/거부면 `Tab::revert_state(Idle)`
+   - `Resume`/`ResumeAndShow` → `resume()` 후 표시
+   - 절전 중 탭에 내비게이션/스크립트 요청이 오면 먼저 재개
+2. **언로드/복원**
+   - `Release` → `WebViewTab` drop, `EngineSlot::Unloaded` 추가
+   - `Recreate`/`RecreateAndShow` → `spawn_engine` + 저장 URL 로 이동, 탭 라벨에 언로드 표시
+3. **자동 정책**
+   - 설정: 절전까지 유휴 시간(기본 5분), 언로드까지 유휴 시간(기본 30분), 메모리 임계값(Private 합계), 절전 예외 탭
+   - 타이머에서 `TabManager::lru_candidates()` 로 후보 선정 → 임계값 초과 시 언로드 우선
+   - 시스템 메모리 압박 감지 (`GlobalMemoryStatusEx` 또는 메모리 리소스 알림) 검토
+4. **보호 플래그 수집**
+   - 폼 입력: 페이지 스크립트 대신 CDP(`DOM`/`Runtime`)로 입력 요소 변경 여부 조회 방안 검토 (WebMessage 는 비활성 유지)
+   - 다운로드: `DownloadStarting` + `StateChanged` 이벤트
+   - 사용자 언로드 시 `unload_risk()` 확인 대화상자
+5. **메모리 측정 고도화**
+   - `GetProcessExtendedInfos` 로 렌더러-프레임 대응 → 탭별 추정 메모리
+   - 상세 보기 창 (프로세스 종류별 Private/Working Set)
+   - 측정값 CSV 기록 옵션 (부하 테스트용)
+6. **부하 테스트 / 성능 평가 도구** (아래 계획)
+7. Phase 1 미검증 항목 Windows 실기 검증 및 수정
+
+## Phase 3 — AI 통합 (요약)
+
+- `noah-mcp` 크레이트: Tokio 기반 stdio MCP 서버, UI 스레드와 채널로 통신 (UI 스레드는 Tokio 를 돌리지 않음)
+- MCP 기본 비활성, 사용자 승인 후 활성, 허용 탭/프로필 목록, 감사 로그
+- 도구: `browser_list_tabs` … `browser_resume_tab` (요구사항 목록), CDP 는 `CallDevToolsProtocolMethod` 로 프로세스 내부에서만
+- 탭별 작업 큐, 타임아웃, 사용자 입력 감지 시 AI 작업 일시 중지/취소, 위험 작업 승인
+- `browser_evaluate` 는 기본 거부, 사용자 승인 및 출처별 허용 정책
+- AI 작업 중인 탭은 `Protection::ai_task` 로 자동 절전/언로드에서 보호 (Core 에 이미 반영)
+
+## Phase 4 — 고도화 (요약)
+
+방문 기록, 다운로드 관리(경로 검증), 프로필 관리(`CreateCoreWebView2ControllerWithOptions` + 프로필 이름), 세션 복구,
+브라우저 프로세스 종료 시 환경 재생성, 설정 화면, 탭 드래그.
+
+## 성능 평가 계획
+
+측정 전에는 어떤 절감 수치도 주장하지 않는다.
+
+- 대상: Chrome, Edge, NOAHSOFT Browser (같은 PC, 같은 날, 확장 프로그램 없음, 새 프로필, 로그인 없음)
+- 기록: OS 빌드, CPU/RAM, 각 브라우저와 WebView2 Runtime 버전, 화면 해상도/DPI
+- 지표: 프로세스 트리 전체의 Private Bytes 합계(주 지표), Working Set 합계(참고, 중복 집계 명시),
+  CPU 사용률(30초 평균), 페이지 로드 시간(`NavigationCompleted` 까지), 절전/언로드 복구 시간
+- 방법: 각 시나리오 3회 반복, 안정화 30초 후 측정, 중앙값 보고
+- 시나리오:
+  1. 브라우저만 실행
+  2. 정적 사이트 1개
+  3. JavaScript 중심 사이트 1개
+  4. 사이트 5개 동시
+  5. 사이트 10개 동시
+  6. 10개 중 9개 절전
+  7. 10개 중 9개 언로드
+  8. MCP 반복 탐색 (Phase 3 이후)
+- 결과는 `docs/benchmarks/<날짜>.md` 에 원시 수치와 함께 기록한다.

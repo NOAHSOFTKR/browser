@@ -1,0 +1,10 @@
+[package]
+name = "noah-core"
+description = "NOAHSOFT Browser core: tab lifecycle, address resolution, memory reporting (engine independent)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
