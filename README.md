@@ -75,7 +75,9 @@ cargo build --release -p noah-browser --target x86_64-pc-windows-gnu
 - `http://`, `https://` URL 과 `about:blank` 는 그대로 엽니다.
 - `example.com`, `sub.example.co.kr/path` 처럼 호스트로 보이면 `https://` 를 붙입니다.
   `localhost`, IP 주소(`127.0.0.1:8080`, `[::1]`)는 `http://` 를 붙입니다.
-- 그 외 입력은 검색합니다 (기본: Bing).
+- `c:` 로 시작하면 나머지를 질문으로 ChatGPT(`https://chatgpt.com/?q=...`)에 보냅니다. 예: `c: 러스트 소유권 설명`.
+  `c:` 만 입력하면 ChatGPT 첫 화면을 엽니다. `C:\Windows` 처럼 드라이브 경로로 보이는 입력은 보내지 않고 차단합니다.
+- 그 외 입력은 Google 에서 검색합니다.
 - 보안상 `javascript:`, `file:`, `data:` 등 그 밖의 스킴은 주소창에서 차단합니다.
 
 상태 표시줄 오른쪽에 앱 프로세스와 WebView2 프로세스(브라우저/렌더러/GPU/유틸리티)의

@@ -6,7 +6,7 @@
 
 | 항목 | 상태 | 방법 |
 |---|---|---|
-| Core 단위 테스트 (상태 머신, 탭 관리, 주소 해석, 메모리 집계, 프로필 경로) | ✅ 통과 (41개) | `cargo test --workspace` (Linux) |
+| Core 단위 테스트 (상태 머신, 탭 관리, 주소 해석, 메모리 집계, 프로필 경로) | ✅ 통과 (43개) | `cargo test --workspace` (Linux) |
 | 단축키 매핑 테스트 | ✅ 통과 (3개) | 같음 |
 | Windows MSVC 타깃 컴파일 + clippy | ✅ 경고 없음 | `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` |
 | Windows GNU 타깃 링크 (실행 파일 생성) | ✅ PE32+ GUI 실행 파일 생성 | `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64) |
@@ -37,7 +37,7 @@
 - 창이 다시 활성화되면 주소창에 있던 포커스가 페이지로 이동한다
 - WebView2 브라우저 프로세스가 종료되면 상태 표시줄 안내만 하고 자동 복구하지 않음 (Phase 4)
 - 권한 요청(카메라/위치 등), 다운로드, 인증서 오류 화면은 WebView2 기본 UI 를 그대로 사용
-- 설정 화면 없음: 검색 엔진은 코드 상수(`DEFAULT_SEARCH_TEMPLATE`)
+- 설정 화면 없음: 검색 엔진(Google)과 `c:` 접두어의 ChatGPT 주소는 코드 상수(`DEFAULT_SEARCH_TEMPLATE`, `GPT_TEMPLATE`)
 - 창을 닫을 때 입력 중인 폼이 있어도 확인하지 않음
 - GNU 빌드는 `WebView2Loader.dll` 동반 배포 필요, 클래식 컨트롤 스타일
 
