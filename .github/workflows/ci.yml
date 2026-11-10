@@ -13,7 +13,8 @@ env:
 jobs:
   windows:
     name: Windows (MSVC)
-    runs-on: windows-latest
+    # CI 전용 Hyper-V Windows VM (self-hosted)
+    runs-on: [self-hosted, windows]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
