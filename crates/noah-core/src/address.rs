@@ -92,7 +92,7 @@ pub fn resolve(input: &str, search_template: &str) -> Result<String, AddressErro
     search_url(s, search_template)
 }
 
-/// `c:` 접두어 뒤의 질문. `C:\\Windows`, `c:/x` 처럼 드라이브 경로로 보이면 `None`
+/// `c:` 접두어 뒤의 질문. `C:\Windows`, `c:/x` 처럼 드라이브 경로로 보이면 `None`
 /// (로컬 경로를 외부 서비스로 보내지 않고, 기존처럼 `c:` 스킴으로 차단되게 한다).
 fn gpt_question(s: &str) -> Option<&str> {
     let prefix = s.get(..GPT_PREFIX.len())?;
