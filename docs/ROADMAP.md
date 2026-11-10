@@ -6,7 +6,7 @@
 
 | 항목 | 상태 | 방법 |
 |---|---|---|
-| Core 단위 테스트 (상태 머신, 탭 관리, 주소 해석, 메모리 집계, 프로필 경로) | ✅ 통과 (38개) | `cargo test --workspace` (Linux) |
+| Core 단위 테스트 (상태 머신, 탭 관리, 주소 해석, 메모리 집계, 프로필 경로) | ✅ 통과 (41개) | `cargo test --workspace` (Linux) |
 | 단축키 매핑 테스트 | ✅ 통과 (3개) | 같음 |
 | Windows MSVC 타깃 컴파일 + clippy | ✅ 경고 없음 | `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` |
 | Windows GNU 타깃 링크 (실행 파일 생성) | ✅ PE32+ GUI 실행 파일 생성 | `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64) |
@@ -44,7 +44,7 @@
 ## Phase 2 — 메모리 관리 (다음 작업)
 
 1. **절전/재개 연결**
-   - `EngineAction::Suspend` → `WebViewTab::try_suspend()` 호출, 결과가 실패/거부면 `Tab::revert_state(Idle)`
+   - `EngineAction::Suspend` → `WebViewTab::try_suspend()` 호출, 결과가 실패/거부면 `TabManager::revert_state(id, Idle)`
    - `Resume`/`ResumeAndShow` → `resume()` 후 표시
    - 절전 중 탭에 내비게이션/스크립트 요청이 오면 먼저 재개
 2. **언로드/복원**

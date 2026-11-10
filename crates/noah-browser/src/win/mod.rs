@@ -134,7 +134,8 @@ fn run_inner(local_app_data: Option<PathBuf>) -> Result<(), String> {
         .map_err(|e| format!("COM 초기화 실패: {e}"))?;
     let result = run_ui(local_app_data);
     // 남은 COM 객체(대기 중 이벤트의 WebView 등)를 CoUninitialize 전에 해제한다.
-    APP.with(|a| drop(a.borrow_mut().take()));
+    let app = APP.with(|a| a.borrow_mut().take());
+    drop(app); // 빌림을 끝낸 뒤 해제한다
     QUEUE.with(|q| q.borrow_mut().clear());
     // SAFETY: 위에서 성공한 CoInitializeEx 와 짝을 이룬다.
     unsafe { CoUninitialize() };
@@ -284,7 +285,8 @@ fn pre_translate(msg: &MSG) -> bool {
         vk: msg.wParam.0 as u32,
         ctrl: key_down(VK_CONTROL),
         shift: key_down(VK_SHIFT),
-        alt: msg.message == WM_SYSKEYDOWN || key_down(VK_MENU),
+        // WM_SYSKEYDOWN 은 포커스 창이 없을 때 Alt 없이도 전달되므로 메시지 종류로 Alt 를 판단하지 않는다.
+        alt: key_down(VK_MENU),
     };
     if msg.hwnd == ADDRESS_HWND.get() && !chord.ctrl && !chord.alt {
         // Enter/Esc 는 주소창에서만 의미가 있다. TranslateMessage 를 건너뛰어 경고음(WM_CHAR)도 막는다.

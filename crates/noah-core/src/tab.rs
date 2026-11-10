@@ -373,7 +373,8 @@ impl Tab {
 
     /// 상태를 전환하고 필요한 엔진 동작을 반환한다.
     /// ACTIVE 로 전환하면 마지막 사용 시각을 갱신한다.
-    pub fn transition(
+    /// 활성 탭 단일성 등 목록 불변식은 [`crate::TabManager`] 가 지키므로 크레이트 밖에 공개하지 않는다.
+    pub(crate) fn transition(
         &mut self,
         to: TabState,
         cause: TransitionCause,
@@ -391,8 +392,8 @@ impl Tab {
     }
 
     /// 엔진 측 작업(예: `TrySuspend`)이 실패했을 때 이전 상태로 되돌린다.
-    /// 상태 머신 규칙을 우회하므로, 엔진 실패 보고 경로에서만 사용한다.
-    pub fn revert_state(&mut self, state: TabState) {
+    /// 상태 머신 규칙을 우회하므로 [`crate::TabManager::revert_state`] 를 통해서만 사용한다.
+    pub(crate) fn revert_state(&mut self, state: TabState) {
         if self.state != TabState::Closed {
             self.state = state;
         }

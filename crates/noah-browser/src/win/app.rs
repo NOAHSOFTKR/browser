@@ -21,8 +21,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, PostMessageW, SendMessageW, SetTimer, SetWindowPos, BN_CLICKED, SIZE_MINIMIZED,
-    SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_MOVE, WM_NOTIFY,
-    WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    SWP_NOACTIVATE, SWP_NOZORDER, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
+    WM_MOVE, WM_NOTIFY, WM_SETFOCUS, WM_SIZE, WM_TIMER,
 };
 
 use super::ui::{self, Controls, Fonts};
@@ -87,6 +87,8 @@ pub struct App {
     search_template: String,
     /// 앱 상태를 빌리지 않은 상태에서 띄울 오류 대화상자 (메시지, 이후 종료 여부).
     pending_dialog: Option<(String, bool)>,
+    /// 창이 비활성화될 때 주소창에 포커스가 있었는가 (재활성화 시 복원).
+    address_focused_on_deactivate: bool,
 }
 
 impl App {
@@ -113,6 +115,7 @@ impl App {
             user_data_folder,
             search_template: DEFAULT_SEARCH_TEMPLATE.to_owned(),
             pending_dialog: None,
+            address_focused_on_deactivate: false,
         };
         app.relayout();
         Ok(app)
@@ -210,10 +213,19 @@ impl App {
                 }
                 None
             }
+            WM_ACTIVATE => {
+                // 비활성화 직전 주소창에 포커스가 있었는지 기억해 두었다가 복원한다.
+                if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    self.address_focused_on_deactivate = self.address_has_focus();
+                }
+                None
+            }
             WM_SETFOCUS => {
-                // 창이 다시 활성화되면 페이지에 포커스를 돌려준다.
-                if let Some(w) = self.active_webview() {
-                    let _ = w.focus();
+                if self.address_focused_on_deactivate {
+                    self.address_focused_on_deactivate = false;
+                    self.focus_address();
+                } else {
+                    self.focus_content_or_address();
                 }
                 Some(LRESULT(0))
             }
@@ -235,6 +247,10 @@ impl App {
                     };
                     if let Some(cmd) = cmd {
                         self.execute(cmd);
+                        // 버튼이 포커스를 가진 채 비활성화되면 키보드 포커스가 사라지므로 되돌린다.
+                        if cmd != Command::NewTab {
+                            self.focus_content_or_address();
+                        }
                         return Some(LRESULT(0));
                     }
                 }
@@ -476,6 +492,15 @@ impl App {
             }
             EngineEvent::ProcessFailed(kind) => {
                 tracing::warn!("{id} WebView2 프로세스 오류: {kind:?}");
+                // 로드 중 프로세스가 죽으면 NavigationCompleted 가 오지 않을 수 있다.
+                if !matches!(kind, ProcessFailure::GpuExited | ProcessFailure::Other(_)) {
+                    if let Some(entry) = self.engines.get_mut(&id) {
+                        entry.loading = false;
+                    }
+                    if is_active {
+                        self.update_toolbar();
+                    }
+                }
                 let message = match kind {
                     ProcessFailure::BrowserExited => {
                         "WebView2 브라우저 프로세스가 종료되었습니다. 프로그램을 다시 시작해 주세요."
@@ -829,13 +854,14 @@ impl App {
     }
 
     /// 빈 탭이면 주소창, 아니면 페이지에 포커스를 준다.
+    /// 엔진이 아직 없으면 아무것도 하지 않는다: 준비 완료(`on_engine_ready`) 시 다시 호출된다.
+    /// (주소창에 포커스를 주면 이후 사용자 입력 중으로 오인해 주소 갱신이 멈추기 때문.)
     fn focus_content_or_address(&self) {
         let blank = self.tabs.active().is_none_or(|t| t.url() == "about:blank");
-        match self.active_webview() {
-            Some(w) if !blank => {
-                let _ = w.focus();
-            }
-            _ => self.focus_address(),
+        if blank {
+            self.focus_address();
+        } else if let Some(w) = self.active_webview() {
+            let _ = w.focus();
         }
     }
 

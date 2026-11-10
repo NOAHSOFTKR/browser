@@ -180,11 +180,30 @@ impl TabManager {
             if !self.tabs.is_empty() {
                 let next_index = index.min(self.tabs.len() - 1);
                 let next_id = self.tabs[next_index].id();
-                let activation = self.activate(next_id, cause, now)?;
-                activated = Some((next_id, activation.action));
+                // 탭은 이미 제거되었으므로 결과(Closure)를 잃지 않도록 활성화 실패는 전파하지 않는다.
+                // (현재 규칙상 IDLE/SUSPENDED/UNLOADED → ACTIVE 는 항상 허용된다.)
+                activated = self
+                    .activate(next_id, cause, now)
+                    .ok()
+                    .map(|activation| (next_id, activation.action));
             }
         }
         Ok(Closure { action, activated })
+    }
+
+    /// 엔진 작업(예: `TrySuspend`)이 실패했을 때 탭 상태를 되돌린다.
+    /// 활성 탭 단일성을 지키기 위해 ACTIVE 로 되돌리거나 활성 탭을 되돌리는 것은 거부한다.
+    pub fn revert_state(&mut self, id: TabId, state: TabState) -> Result<(), TabsError> {
+        let is_active = self.active == Some(id);
+        let tab = self.get_mut(id).ok_or(TabsError::NotFound(id))?;
+        if is_active || matches!(state, TabState::Active | TabState::Closed) {
+            return Err(TabsError::Transition(TransitionError::Invalid {
+                from: tab.state(),
+                to: state,
+            }));
+        }
+        tab.revert_state(state);
+        Ok(())
     }
 
     /// 탭을 `to_index` 위치로 옮긴다. 범위를 넘으면 끝으로 옮긴다.
@@ -387,8 +406,8 @@ mod tests {
         m.get_mut(ids[0])
             .unwrap()
             .touch(t0 + Duration::from_secs(10));
-        m.activate(ids[3], USER, t0 + Duration::from_secs(600))
-            .unwrap();
+        // 활성 탭은 오래되었어도(t0) 후보에서 제외되어야 한다.
+        m.activate(ids[3], USER, t0).unwrap();
 
         let now = t0 + Duration::from_secs(600);
         let min_idle = Duration::from_secs(300);
@@ -431,5 +450,51 @@ mod tests {
             now,
         );
         assert_eq!(got, vec![ids[1], ids[2], ids[0]]);
+    }
+
+    #[test]
+    fn ai_close_blocked_by_ai_task_and_download() {
+        let now = Instant::now();
+        let setters: [fn(&mut crate::Protection); 2] =
+            [|p| p.ai_task = true, |p| p.downloading = true];
+        for set in setters {
+            let (mut m, ids) = manager_with(1, now);
+            set(m.get_mut(ids[0]).unwrap().protection_mut());
+            assert!(matches!(
+                m.close(ids[0], TransitionCause::Ai, now),
+                Err(TabsError::Transition(TransitionError::Protected { .. }))
+            ));
+            assert_eq!(m.len(), 1);
+            assert!(m.close(ids[0], USER, now).is_ok());
+        }
+    }
+
+    #[test]
+    fn policy_cannot_close_unloaded_tab() {
+        let now = Instant::now();
+        let (mut m, ids) = manager_with(1, now);
+        m.get_mut(ids[0])
+            .unwrap()
+            .transition(TabState::Unloaded, USER, now)
+            .unwrap();
+        assert!(matches!(
+            m.close(ids[0], TransitionCause::Policy, now),
+            Err(TabsError::Transition(TransitionError::NotAllowed { .. }))
+        ));
+    }
+
+    #[test]
+    fn revert_state_keeps_single_active_tab() {
+        let now = Instant::now();
+        let (mut m, ids) = manager_with(2, now);
+        m.activate(ids[0], USER, now).unwrap();
+        m.get_mut(ids[1])
+            .unwrap()
+            .transition(TabState::Suspended, USER, now)
+            .unwrap();
+        assert!(m.revert_state(ids[1], TabState::Active).is_err());
+        assert!(m.revert_state(ids[0], TabState::Idle).is_err());
+        assert_eq!(m.revert_state(ids[1], TabState::Idle), Ok(()));
+        assert_eq!(m.get(ids[1]).unwrap().state(), TabState::Idle);
     }
 }
