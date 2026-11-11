@@ -15,11 +15,19 @@ jobs:
     name: Windows (MSVC)
     # CI 전용 Hyper-V Windows VM (self-hosted)
     runs-on: [self-hosted, windows]
+    defaults:
+      run:
+        # self-hosted VM 에는 bash 와 pwsh 가 PATH 에 없을 수 있으므로 내장 Windows PowerShell 을 쓴다.
+        shell: powershell
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # dtolnay/rust-toolchain 은 내부에서 bash 를 쓰므로 VM 에 미리 설치한 rustup 을 직접 호출한다.
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy -c rustfmt
+          rustup default stable
+          rustc --version
+          cargo clippy --version
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
