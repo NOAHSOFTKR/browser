@@ -10,7 +10,7 @@
 | 단축키 매핑 테스트 | ✅ 통과 (3개) | 같음 |
 | Windows MSVC 타깃 컴파일 + clippy | ✅ 경고 없음 | `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` |
 | Windows GNU 타깃 링크 (실행 파일 생성) | ✅ PE32+ GUI 실행 파일 생성 | `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64) |
-| MSVC 링크 (정적 WebView2 로더, 매니페스트 포함) | ⏳ CI(self-hosted Windows 러너)에서 확인 | `.github/workflows/ci.yml` |
+| Windows MSVC 네이티브 fmt·clippy·테스트·릴리스 빌드 (정적 WebView2 로더, 매니페스트 포함) | ✅ 통과 (self-hosted Windows 러너) | `.github/workflows/ci.yml` |
 | 실제 실행: 창 생성, WebView2 초기화, 탐색, 탭, 단축키, 메모리 표시, 종료 정리 | ❌ **미검증** | Windows 에서 수동 확인 필요 |
 | DPI 변경, 최소화/복원, Segoe MDL2 Assets 미설치 시 대체 글리프 | ❌ **미검증** | |
 | 샌드박스 렌더러 프로세스의 메모리 조회 권한 | ❌ **미검증** | 실패 시 "측정 실패 N" 으로 표시됨 |
