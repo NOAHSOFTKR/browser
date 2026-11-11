@@ -36,10 +36,13 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --release -p noah-browser
+      # 빌드 산출물 보관은 편의 기능이다. 계정의 Actions 저장 용량이 차도 빌드/테스트 결과는 유지한다.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: noah-browser-windows-x64
           path: target/release/noah-browser.exe
+          retention-days: 7
 
   linux:
     name: Linux (core tests, Windows cross-check)
