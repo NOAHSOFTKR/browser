@@ -58,6 +58,8 @@ pub enum AppEvent {
     EnvironmentReady(Result<Environment, EngineError>),
     EngineReady(TabId, Result<WebViewTab, EngineError>),
     Engine(TabId, EngineEvent),
+    /// `TrySuspend` 완료. `Ok(false)` 는 Runtime 이 절전을 거부했음을 뜻한다.
+    SuspendDone(TabId, Result<bool, EngineError>),
     Command(Command),
 }
 

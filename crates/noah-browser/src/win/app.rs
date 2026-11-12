@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use noah_core::address::{self, DEFAULT_SEARCH_TEMPLATE};
 use noah_core::memory::MemoryReport;
@@ -32,6 +32,35 @@ use crate::commands::{command_for_chord, Command};
 const MEMORY_TIMER_ID: usize = 1;
 const MEMORY_INTERVAL_MS: u32 = 5_000;
 
+/// 자동 절전/언로드 정책. 설정 화면이 생기기 전까지는 기본값과 환경 변수로만 정한다.
+#[derive(Debug, Clone, Copy)]
+struct PowerPolicy {
+    /// 이 시간 이상 쓰지 않은 백그라운드 탭을 절전한다. `None` 이면 끔.
+    suspend_after: Option<Duration>,
+    /// 이 시간 이상 쓰지 않은 백그라운드 탭을 언로드한다. `None` 이면 끔.
+    unload_after: Option<Duration>,
+}
+
+impl PowerPolicy {
+    const DEFAULT_SUSPEND_SECS: u64 = 5 * 60;
+    const DEFAULT_UNLOAD_SECS: u64 = 30 * 60;
+
+    /// `NOAH_SUSPEND_SECS` / `NOAH_UNLOAD_SECS` (초, 0 이면 끔)로 기본값을 바꿀 수 있다.
+    fn from_env() -> Self {
+        let read = |name: &str, default: u64| {
+            let secs = std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default);
+            (secs > 0).then(|| Duration::from_secs(secs))
+        };
+        Self {
+            suspend_after: read("NOAH_SUSPEND_SECS", Self::DEFAULT_SUSPEND_SECS),
+            unload_after: read("NOAH_UNLOAD_SECS", Self::DEFAULT_UNLOAD_SECS),
+        }
+    }
+}
+
 enum EnvState {
     Creating,
     Ready(Environment),
@@ -44,6 +73,8 @@ enum EngineSlot {
     /// 컨트롤러 생성 요청을 보냄.
     Creating,
     Ready(WebViewTab),
+    /// 언로드됨: 엔진 인스턴스 없음. 탭을 다시 쓰면 새로 만든다.
+    Unloaded,
     Failed,
 }
 
@@ -89,6 +120,7 @@ pub struct App {
     pending_dialog: Option<(String, bool)>,
     /// 창이 비활성화될 때 주소창에 포커스가 있었는가 (재활성화 시 복원).
     address_focused_on_deactivate: bool,
+    policy: PowerPolicy,
 }
 
 impl App {
@@ -116,7 +148,9 @@ impl App {
             search_template: DEFAULT_SEARCH_TEMPLATE.to_owned(),
             pending_dialog: None,
             address_focused_on_deactivate: false,
+            policy: PowerPolicy::from_env(),
         };
+        tracing::info!("자동 절전/언로드 정책: {:?}", app.policy);
         app.relayout();
         Ok(app)
     }
@@ -184,6 +218,7 @@ impl App {
             AppEvent::EnvironmentReady(Err(e)) => self.fail_environment(e),
             AppEvent::EngineReady(id, result) => self.on_engine_ready(id, result),
             AppEvent::Engine(id, event) => self.on_engine_event(id, event),
+            AppEvent::SuspendDone(id, result) => self.on_suspend_done(id, result),
             AppEvent::Command(cmd) => self.execute(cmd),
         }
     }
@@ -275,6 +310,7 @@ impl App {
                 None
             }
             WM_TIMER if wparam.0 == MEMORY_TIMER_ID => {
+                self.run_power_policy();
                 if !self.minimized {
                     self.update_memory();
                 }
@@ -371,6 +407,13 @@ impl App {
             tracing::debug!("{id} 닫힌 탭의 WebView 를 해제합니다");
             return;
         };
+        let wants_engine = self.tabs.get(id).is_some_and(|t| t.state().has_engine());
+        if !wants_engine {
+            // 생성 중에 탭이 언로드되었다. 만든 WebView 는 여기서 drop 한다.
+            entry.slot = EngineSlot::Unloaded;
+            tracing::debug!("{id} 언로드된 탭의 WebView 를 해제합니다");
+            return;
+        }
         match result {
             Ok(webview) => {
                 entry.slot = EngineSlot::Ready(webview);
@@ -594,17 +637,140 @@ impl App {
                     entry.slot = EngineSlot::Failed;
                 }
             }
-            EngineAction::Suspend
-            | EngineAction::Resume
-            | EngineAction::ResumeAndShow
-            | EngineAction::Release
-            | EngineAction::Recreate
-            | EngineAction::RecreateAndShow => {
-                // Phase 1 의 UI 는 이 전환을 요청하지 않는다. Phase 2 에서 절전/언로드와 함께 구현한다.
-                tracing::warn!("{id} 엔진 동작 {action:?} 는 아직 구현되지 않았습니다 (Phase 2)");
+            EngineAction::Suspend => self.suspend_engine(id),
+            EngineAction::Resume | EngineAction::ResumeAndShow => {
+                if let Some(w) = self.webview(id) {
+                    if let Err(e) = w.resume() {
+                        tracing::warn!("{id} 재개 실패: {e}");
+                    }
+                }
+                tracing::info!("{id} 절전 해제");
                 self.sync_engine(id);
+                self.update_tab_item(id);
+            }
+            EngineAction::Release => {
+                // drop 시 핸들러 해제와 컨트롤러 Close 가 수행된다. URL/제목은 Core 의 탭에 남는다.
+                if let Some(entry) = self.engines.get_mut(&id) {
+                    *entry = EngineEntry::new(EngineSlot::Unloaded);
+                }
+                tracing::info!("{id} 언로드 (엔진 해제)");
+                self.update_tab_item(id);
+            }
+            EngineAction::Recreate | EngineAction::RecreateAndShow => {
+                tracing::info!("{id} 언로드된 탭 복원");
+                match self.env {
+                    // 준비 완료(`on_engine_ready`) 시 저장된 URL 로 이동하고 상태에 맞게 표시한다.
+                    EnvState::Ready(_) => self.spawn_engine(id),
+                    EnvState::Creating | EnvState::Failed => {
+                        let slot = if matches!(self.env, EnvState::Creating) {
+                            EngineSlot::WaitingEnvironment
+                        } else {
+                            EngineSlot::Failed
+                        };
+                        if let Some(entry) = self.engines.get_mut(&id) {
+                            entry.slot = slot;
+                        }
+                    }
+                }
+                self.update_tab_item(id);
             }
         }
+    }
+
+    // ── 절전 / 언로드 ──────────────────────────────────────────────────
+
+    /// 숨겨진 WebView 에 `TrySuspend` 를 요청한다. 요청할 수 없으면 탭을 IDLE 로 되돌린다.
+    fn suspend_engine(&mut self, id: TabId) {
+        let requested = match self.webview(id) {
+            Some(w) => w.try_suspend(move |result| post_event(AppEvent::SuspendDone(id, result))),
+            None => Err(EngineError::Unsupported("엔진이 준비되지 않은 탭의 절전")),
+        };
+        if let Err(e) = requested {
+            tracing::debug!("{id} 절전 요청 실패: {e}");
+            let _ = self.tabs.revert_state(id, TabState::Idle);
+        }
+    }
+
+    fn on_suspend_done(&mut self, id: TabId, result: Result<bool, EngineError>) {
+        let Some(state) = self.tabs.get(id).map(|t| t.state()) else {
+            return;
+        };
+        let suspended = match result {
+            Ok(suspended) => suspended,
+            Err(e) => {
+                tracing::debug!("{id} 절전 실패: {e}");
+                false
+            }
+        };
+        if state != TabState::Suspended {
+            // 완료를 기다리는 사이 탭이 다시 쓰이기 시작했다. 중지되었다면 풀어 준다.
+            if suspended && state.has_engine() {
+                if let Some(w) = self.webview(id) {
+                    let _ = w.resume();
+                }
+                self.sync_engine(id);
+            }
+            return;
+        }
+        if suspended {
+            tracing::info!("{id} 절전");
+            self.update_tab_item(id);
+        } else {
+            tracing::debug!("{id} Runtime 이 절전을 거부했습니다");
+            let _ = self.tabs.revert_state(id, TabState::Idle);
+        }
+    }
+
+    /// 오래 쓰지 않은 백그라운드 탭을 절전/언로드한다. 보호된 탭과 활성 탭은 Core 가 걸러 낸다.
+    fn run_power_policy(&mut self) {
+        const POLICY: TransitionCause = TransitionCause::Policy;
+        let now = Instant::now();
+        if let Some(min_idle) = self.policy.unload_after {
+            for id in self
+                .tabs
+                .lru_candidates(TabState::Unloaded, POLICY, min_idle, now)
+            {
+                if self.is_busy(id) {
+                    continue;
+                }
+                match self
+                    .tabs
+                    .set_background_state(id, TabState::Unloaded, POLICY, now)
+                {
+                    Ok(action) => self.apply_engine_action(id, action),
+                    Err(e) => tracing::debug!("{id} 언로드 불가: {e}"),
+                }
+            }
+        }
+        if let Some(min_idle) = self.policy.suspend_after {
+            for id in self
+                .tabs
+                .lru_candidates(TabState::Suspended, POLICY, min_idle, now)
+            {
+                // 절전은 IDLE 탭만 대상이다 (언로드된 탭은 후보에 들어오지 않는다).
+                if self.is_busy(id) || self.webview(id).is_none() {
+                    continue;
+                }
+                match self
+                    .tabs
+                    .set_background_state(id, TabState::Suspended, POLICY, now)
+                {
+                    Ok(action) => self.apply_engine_action(id, action),
+                    Err(e) => tracing::debug!("{id} 절전 불가: {e}"),
+                }
+            }
+        }
+    }
+
+    /// 엔진 생성 중이거나 페이지를 불러오는 중인 탭은 자동 정책 대상에서 뺀다.
+    fn is_busy(&self, id: TabId) -> bool {
+        self.engines.get(&id).is_none_or(|e| {
+            e.loading
+                || matches!(
+                    e.slot,
+                    EngineSlot::WaitingEnvironment | EngineSlot::Creating
+                )
+        })
     }
 
     /// 탭 상태에 맞게 WebView 의 표시 여부, 영역, 메모리 목표 수준을 맞춘다.
@@ -759,7 +925,11 @@ impl App {
     fn rebuild_tab_strip(&self) {
         self.controls.tab_strip_clear();
         for (index, tab) in self.tabs.iter().enumerate() {
-            let label = ui::tab_label(tab.display_title(), tab.protection().media_playing);
+            let label = ui::tab_label(
+                tab.display_title(),
+                tab.protection().media_playing,
+                tab.state(),
+            );
             self.controls.tab_strip_insert(index, &label);
         }
         let index = self.tabs.active_id().and_then(|id| self.tabs.index_of(id));
@@ -768,7 +938,11 @@ impl App {
 
     fn update_tab_item(&self, id: TabId) {
         if let (Some(index), Some(tab)) = (self.tabs.index_of(id), self.tabs.get(id)) {
-            let label = ui::tab_label(tab.display_title(), tab.protection().media_playing);
+            let label = ui::tab_label(
+                tab.display_title(),
+                tab.protection().media_playing,
+                tab.state(),
+            );
             self.controls.tab_strip_set(index, &label);
         }
     }

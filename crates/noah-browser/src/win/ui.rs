@@ -2,6 +2,7 @@
 //!
 //! UI 를 HTML/WebView 로 그리지 않으므로 페이지용 WebView2 외에 UI 전용 WebView2 인스턴스가 없다.
 
+use noah_core::TabState;
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -451,8 +452,14 @@ fn make_lparam(lo: i32, hi: i32) -> LPARAM {
 }
 
 /// 탭 표시줄 라벨 (길면 말줄임).
-pub fn tab_label(title: &str, media_playing: bool) -> String {
+pub fn tab_label(title: &str, media_playing: bool, state: TabState) -> String {
     let mut label = String::new();
+    // 절전/언로드된 탭 표시 (기본 UI 폰트에 있는 글리프만 사용).
+    match state {
+        TabState::Suspended => label.push_str("‖ "),
+        TabState::Unloaded => label.push_str("○ "),
+        _ => {}
+    }
     if media_playing {
         label.push_str("♪ ");
     }

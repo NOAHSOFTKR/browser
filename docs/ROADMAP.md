@@ -11,7 +11,9 @@
 | Windows MSVC 타깃 컴파일 + clippy | ✅ 경고 없음 | `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` |
 | Windows GNU 타깃 링크 (실행 파일 생성) | ✅ PE32+ GUI 실행 파일 생성 | `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64) |
 | Windows MSVC 네이티브 fmt·clippy·테스트·릴리스 빌드 (정적 WebView2 로더, 매니페스트 포함) | ✅ 통과 (self-hosted Windows 러너) | `.github/workflows/ci.yml` |
-| 실제 실행: 창 생성, WebView2 초기화, 탐색, 탭, 단축키, 메모리 표시, 종료 정리 | ❌ **미검증** | Windows 에서 수동 확인 필요 |
+| 실제 실행: 창 생성, WebView2 초기화, 탐색, 제목 갱신, 새 탭, 탭 전환, 종료 정리(잔여 `msedgewebview2.exe` 없음) | ✅ 확인 (Windows 11, Runtime 157) | 실행 후 창 제목·프로세스·로그 확인 |
+| 자동 절전 → 언로드 → 복원, 절전 → 재개 | ✅ 확인 (같은 환경) | `NOAH_SUSPEND_SECS=6`, `NOAH_UNLOAD_SECS=20` 으로 실행, 로그와 렌더러 프로세스 수 확인 |
+| 단축키, 뒤로/앞으로, 팝업 차단, 메모리 표시 값의 정확성 | ❌ **미검증** | 아래 체크리스트로 수동 확인 필요 |
 | DPI 변경, 최소화/복원, Segoe MDL2 Assets 미설치 시 대체 글리프 | ❌ **미검증** | |
 | 샌드박스 렌더러 프로세스의 메모리 조회 권한 | ❌ **미검증** | 실패 시 "측정 실패 N" 으로 표시됨 |
 
@@ -41,7 +43,12 @@
 - 창을 닫을 때 입력 중인 폼이 있어도 확인하지 않음
 - GNU 빌드는 `WebView2Loader.dll` 동반 배포 필요, 클래식 컨트롤 스타일
 
-## Phase 2 — 메모리 관리 (다음 작업)
+## Phase 2 — 메모리 관리 (진행 중)
+
+완료: 1 (절전/재개 연결), 2 (언로드/복원), 3 중 유휴 시간 기반 자동 정책
+(기본 절전 5분, 언로드 30분. 환경 변수 `NOAH_SUSPEND_SECS`, `NOAH_UNLOAD_SECS` 로 변경, 0 이면 끔).
+남음: 3 의 메모리 임계값·절전 예외 설정·시스템 메모리 압박 감지, 4, 5, 6, 그리고 7 의 나머지 항목.
+절전 중 탭에 대한 내비게이션/스크립트 요청은 아직 경로가 없다 (Phase 3 의 MCP 에서 필요).
 
 1. **절전/재개 연결**
    - `EngineAction::Suspend` → `WebViewTab::try_suspend()` 호출, 결과가 실패/거부면 `TabManager::revert_state(id, Idle)`

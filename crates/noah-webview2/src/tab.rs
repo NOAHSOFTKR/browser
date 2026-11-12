@@ -418,7 +418,6 @@ impl WebViewTab {
 
     /// 렌더러 일시 중지 시도 (ICoreWebView2_3). WebView 가 숨김 상태여야 한다.
     /// `done(Ok(true))` 면 중지됨, `Ok(false)` 면 Runtime 이 거부함 (미디어 재생 등).
-    /// Phase 2 에서 절전 정책과 연결한다. **미검증**.
     pub fn try_suspend<F>(&self, done: F) -> Result<()>
     where
         F: FnOnce(Result<bool>) + 'static,
@@ -436,7 +435,7 @@ impl WebViewTab {
         Ok(())
     }
 
-    /// 일시 중지 해제. **미검증** (Phase 2).
+    /// 일시 중지 해제.
     pub fn resume(&self) -> Result<()> {
         let webview3: ICoreWebView2_3 = self
             .webview
