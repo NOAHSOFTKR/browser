@@ -13,12 +13,21 @@ env:
 jobs:
   windows:
     name: Windows (MSVC)
-    runs-on: windows-latest
+    # CI 전용 Hyper-V Windows VM (self-hosted)
+    runs-on: [self-hosted, windows]
+    defaults:
+      run:
+        # self-hosted VM 에는 bash 와 pwsh 가 PATH 에 없을 수 있으므로 내장 Windows PowerShell 을 쓴다.
+        shell: powershell
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # dtolnay/rust-toolchain 은 내부에서 bash 를 쓰므로 VM 에 미리 설치한 rustup 을 직접 호출한다.
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy -c rustfmt
+          rustup default stable
+          rustc --version
+          cargo clippy --version
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -27,10 +36,13 @@ jobs:
         run: cargo test --workspace
       - name: Build release
         run: cargo build --release -p noah-browser
+      # 빌드 산출물 보관은 편의 기능이다. 계정의 Actions 저장 용량이 차도 빌드/테스트 결과는 유지한다.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: noah-browser-windows-x64
           path: target/release/noah-browser.exe
+          retention-days: 7
 
   linux:
     name: Linux (core tests, Windows cross-check)

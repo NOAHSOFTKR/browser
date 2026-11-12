@@ -5,7 +5,8 @@
 //! - `about:blank`
 //! - 호스트처럼 보이는 입력 (`example.com`, `localhost:3000`, `127.0.0.1/path`)
 //!   → 도메인은 `https://`, `localhost`/IP 리터럴은 `http://` 를 붙인다
-//! - 그 외 → 검색 URL
+//! - `c:` 로 시작하는 입력 → 나머지를 질문으로 ChatGPT 에 전달 (`c: 오늘 날씨`)
+//! - 그 외 → 검색 URL (기본: Google)
 //!
 //! 보안: `javascript:`, `file:`, `data:`, `vbscript:` 등 http(s) 이외의 스킴은
 //! 주소창에서 차단한다 (self-XSS, 로컬 파일 노출 방지). 필요해지면 명시적 허용 목록으로 확장한다.
@@ -13,7 +14,14 @@
 use std::fmt;
 
 /// 기본 검색 URL 템플릿. `{query}` 가 인코딩된 검색어로 치환된다.
-pub const DEFAULT_SEARCH_TEMPLATE: &str = "https://www.bing.com/search?q={query}";
+pub const DEFAULT_SEARCH_TEMPLATE: &str = "https://www.google.com/search?q={query}";
+
+/// `c:` 접두어 입력을 보낼 ChatGPT URL 템플릿.
+pub const GPT_TEMPLATE: &str = "https://chatgpt.com/?q={query}";
+/// 질문 없이 `c:` 만 입력했을 때 여는 주소.
+const GPT_HOME: &str = "https://chatgpt.com/";
+/// GPT 로 보내는 접두어 (대소문자 무시).
+const GPT_PREFIX: &str = "c:";
 
 const QUERY_PLACEHOLDER: &str = "{query}";
 
@@ -54,6 +62,13 @@ pub fn resolve(input: &str, search_template: &str) -> Result<String, AddressErro
     if s.eq_ignore_ascii_case("about:blank") {
         return Ok("about:blank".to_owned());
     }
+    if let Some(question) = gpt_question(s) {
+        return if question.is_empty() {
+            Ok(GPT_HOME.to_owned())
+        } else {
+            search_url(question, GPT_TEMPLATE)
+        };
+    }
 
     if let Some(scheme) = explicit_scheme(s) {
         let scheme = scheme.to_ascii_lowercase();
@@ -75,6 +90,20 @@ pub fn resolve(input: &str, search_template: &str) -> Result<String, AddressErro
     }
 
     search_url(s, search_template)
+}
+
+/// `c:` 접두어 뒤의 질문. `C:\Windows`, `c:/x` 처럼 드라이브 경로로 보이면 `None`
+/// (로컬 경로를 외부 서비스로 보내지 않고, 기존처럼 `c:` 스킴으로 차단되게 한다).
+fn gpt_question(s: &str) -> Option<&str> {
+    let prefix = s.get(..GPT_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(GPT_PREFIX) {
+        return None;
+    }
+    let rest = &s[GPT_PREFIX.len()..];
+    if rest.starts_with(['\\', '/']) {
+        return None;
+    }
+    Some(rest.trim())
 }
 
 /// 허용된 내비게이션 URL 인가 (새 창 요청 등 웹페이지가 넘긴 URL 검증용).
@@ -292,32 +321,65 @@ mod tests {
     fn non_hosts_become_search() {
         assert_eq!(
             r("rust lang").unwrap(),
-            "https://www.bing.com/search?q=rust+lang"
+            "https://www.google.com/search?q=rust+lang"
         );
-        assert_eq!(r("hello").unwrap(), "https://www.bing.com/search?q=hello");
-        assert_eq!(r("foo.").unwrap(), "https://www.bing.com/search?q=foo.");
-        assert_eq!(r("a..b").unwrap(), "https://www.bing.com/search?q=a..b");
+        assert_eq!(r("hello").unwrap(), "https://www.google.com/search?q=hello");
+        assert_eq!(r("foo.").unwrap(), "https://www.google.com/search?q=foo.");
+        assert_eq!(r("a..b").unwrap(), "https://www.google.com/search?q=a..b");
         assert_eq!(
             r("c++ & rust").unwrap(),
-            "https://www.bing.com/search?q=c%2B%2B+%26+rust"
+            "https://www.google.com/search?q=c%2B%2B+%26+rust"
         );
         assert_eq!(
             r("한글").unwrap(),
-            "https://www.bing.com/search?q=%ED%95%9C%EA%B8%80"
+            "https://www.google.com/search?q=%ED%95%9C%EA%B8%80"
         );
         assert_eq!(
             r("what is 1:2").unwrap(),
-            "https://www.bing.com/search?q=what+is+1%3A2"
+            "https://www.google.com/search?q=what+is+1%3A2"
         );
         // 사용자 정보가 포함된 입력은 URL 로 추정하지 않음
         assert_eq!(
             r("user@evil.com").unwrap(),
-            "https://www.bing.com/search?q=user%40evil.com"
+            "https://www.google.com/search?q=user%40evil.com"
         );
         // 범위를 넘는 포트
         assert_eq!(
             r("example.com:99999").unwrap(),
-            "https://www.bing.com/search?q=example.com%3A99999"
+            "https://www.google.com/search?q=example.com%3A99999"
+        );
+    }
+
+    #[test]
+    fn c_prefix_goes_to_gpt() {
+        assert_eq!(
+            r("c: 오늘 날씨").unwrap(),
+            "https://chatgpt.com/?q=%EC%98%A4%EB%8A%98+%EB%82%A0%EC%94%A8"
+        );
+        assert_eq!(
+            r("c:rust 소유권").unwrap(),
+            "https://chatgpt.com/?q=rust+%EC%86%8C%EC%9C%A0%EA%B6%8C"
+        );
+        assert_eq!(
+            r("C: what is 1+1?").unwrap(),
+            "https://chatgpt.com/?q=what+is+1%2B1%3F"
+        );
+        assert_eq!(r("  c:   ").unwrap(), "https://chatgpt.com/");
+        assert_eq!(r("c:").unwrap(), "https://chatgpt.com/");
+    }
+
+    #[test]
+    fn drive_paths_are_not_sent_to_gpt() {
+        assert_eq!(
+            r(r"C:\Windows\win.ini"),
+            Err(AddressError::BlockedScheme("c".into()))
+        );
+        assert_eq!(r("c:/Users"), Err(AddressError::BlockedScheme("c".into())));
+        // c 로 시작하는 다른 입력은 영향 없음
+        assert_eq!(r("cat").unwrap(), "https://www.google.com/search?q=cat");
+        assert_eq!(
+            r("chrome://settings"),
+            Err(AddressError::BlockedScheme("chrome".into()))
         );
     }
 
