@@ -210,10 +210,10 @@ impl App {
     pub fn enable_mcp(
         &mut self,
         calls: std::sync::mpsc::Receiver<super::mcp_bridge::McpCall>,
-        allow_evaluate: bool,
+        config: noah_mcp::Config,
     ) {
-        tracing::info!("MCP 사용 (browser_evaluate 허용: {allow_evaluate})");
-        self.mcp = Some(mcp::McpState::new(calls, allow_evaluate));
+        tracing::info!("MCP 사용 ({config:?})");
+        self.mcp = Some(mcp::McpState::new(calls, config));
         self.update_window_title();
     }
 

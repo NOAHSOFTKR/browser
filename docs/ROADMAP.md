@@ -15,6 +15,7 @@
 | 자동 절전 → 언로드 → 복원, 절전 → 재개 | ✅ 확인 (같은 환경) | `NOAH_SUSPEND_SECS=6`, `NOAH_UNLOAD_SECS=20` 으로 실행, 로그와 렌더러 프로세스 수 확인 |
 | 폼 입력 보호(값이 바뀐 폼이 있으면 절전만 하고 언로드하지 않음), 다운로드 보호(끝난 뒤 언로드) | ✅ 확인 (같은 환경) | 로컬 테스트 서버의 폼 페이지와 40초짜리 다운로드로 확인 |
 | MCP: stdio 연결, 도구 8종(+`browser_evaluate`), URL 차단, 폼 보호에 의한 닫기 거부, 절전된 탭 자동 재개, 연결 종료 후 계속 실행 | ✅ 확인 (같은 환경) | Python MCP 클라이언트로 `noah-browser.exe --mcp` 를 띄워 호출 |
+| MCP 클릭/입력/스크린샷: 선택자·좌표 클릭, 덮어쓰기·Enter 입력, 한글 입력, 탭 전환 직후 클릭(8/8), 숨겨진 탭 거부, 배율 125% 에서 스크린샷 좌표 일치 | ✅ 확인 (같은 환경) | 로컬 테스트 페이지에 MCP 로 조작 후 `browser_get_text` 와 스크린샷으로 확인 |
 | 단축키, 뒤로/앞으로, 팝업 차단, 메모리 표시 값의 정확성 | ❌ **미검증** | 아래 체크리스트로 수동 확인 필요 |
 | DPI 변경, 최소화/복원, Segoe MDL2 Assets 미설치 시 대체 글리프 | ❌ **미검증** | |
 | 샌드박스 렌더러 프로세스의 메모리 조회 권한 | ❌ **미검증** | 실패 시 "측정 실패 N" 으로 표시됨 |
@@ -92,9 +93,16 @@
 - AI 요청은 `TransitionCause::Ai` 로 상태 머신을 거친다. 닫기 전에 폼 입력을 검사하고,
   대기 중인 호출이 있는 탭은 `Protection::ai_task` 로 보호한다. 호출별 시간 제한 40초.
 
+- 페이지 조작: `browser_list_elements`, `browser_click`, `browser_type`, `browser_screenshot`.
+  CDP 를 프로세스 안에서만 호출한다 (`CallDevToolsProtocolMethod`, 원격 디버깅 포트 없음).
+  입력은 `Input.dispatchMouseEvent` / `Input.insertText` / `Input.dispatchKeyEvent` 로 보내 실제 사용자 입력처럼 처리되고,
+  스크린샷은 `Page.captureScreenshot` 을 CSS 픽셀 크기로 찍는다. `--mcp-read-only` 로 클릭/입력을 끌 수 있다.
+  알게 된 점: 숨겨진 WebView 는 마우스/키 입력을 버리고 캡처가 끝나지 않을 수 있어 앞에 있는 탭에서만 허용한다.
+  탭을 앞으로 가져온 직후에도 첫 프레임 전의 클릭이 버려져, 입력 전에 프레임을 기다린다 (최대 300ms).
+
 남음:
 
-- 클릭/입력/스크린샷 도구 (CDP `CallDevToolsProtocolMethod`, `CapturePreview`)
+- 드래그, 스크롤, 개별 키 입력, 전체 페이지 스크린샷, iframe 안의 요소 선택
 - 사용자 승인 흐름: 처음 연결할 때와 위험 작업(스크립트 실행 등)마다 묻는 대화상자, 출처별 허용 정책
 - 허용 탭/프로필 목록 (지금은 모든 탭이 대상)
 - 사용자 입력 감지 시 AI 작업 일시 중지/취소, 탭별 작업 큐

@@ -30,8 +30,8 @@
 | 프로세스 상세(프레임별) | `ICoreWebView2Environment13::GetProcessExtendedInfos` | 미사용 (Phase 2 탭별 추정) |
 | 오디오 재생 감지 | `ICoreWebView2_8::add_IsDocumentPlayingAudioChanged` | 사용 (절전 보호 플래그) |
 | 다운로드 이벤트 | `ICoreWebView2_4::add_DownloadStarting` | 미사용 (Phase 4) |
-| CDP | `ICoreWebView2::CallDevToolsProtocolMethod` | 미사용 (Phase 3) |
-| 스크린샷 | `ICoreWebView2::CapturePreview` | 미사용 (Phase 3) |
+| CDP | `ICoreWebView2::CallDevToolsProtocolMethod` | MCP 의 클릭/입력/스크린샷에 사용 |
+| 스크린샷 | CDP `Page.captureScreenshot` (`CapturePreview` 대신: base64 로 바로 받고 영역·배율을 지정할 수 있음) | MCP 에 사용 |
 | 단축키 | `ICoreWebView2Controller::add_AcceleratorKeyPressed` | 사용 |
 
 상위 인터페이스(`_3`, `_8`, `_19`, `Environment8`)는 `QueryInterface`(`cast`)로 얻고, 실패하면 기능을 건너뛴다.

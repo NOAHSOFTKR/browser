@@ -30,6 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ME
 
 use crate::error::{EngineError, Result};
 use crate::Bounds;
+use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 
 /// 엔진이 앱에 알리는 이벤트. 데이터가 필요한 경우 앱이 [`WebViewTab`] 에서 다시 조회한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,6 +461,28 @@ impl WebViewTab {
         }));
         // SAFETY: HSTRING 은 호출 동안 유효하고, 핸들러는 유효한 COM 객체이다.
         unsafe { self.webview.ExecuteScript(&HSTRING::from(script), &handler) }?;
+        Ok(())
+    }
+
+    /// DevTools Protocol 메서드를 호출하고 결과를 JSON 문자열로 돌려준다.
+    /// 프로세스 안에서만 쓰며 원격 디버깅 포트는 열지 않는다.
+    pub fn call_cdp<F>(&self, method: &str, params_json: &str, done: F) -> Result<()>
+    where
+        F: FnOnce(Result<String>) + 'static,
+    {
+        let handler =
+            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+                done(result.map(|()| json).map_err(EngineError::from));
+                Ok(())
+            }));
+        // SAFETY: HSTRING 은 호출 동안 유효하고, 핸들러는 유효한 COM 객체이다.
+        unsafe {
+            self.webview.CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params_json),
+                &handler,
+            )
+        }?;
         Ok(())
     }
 

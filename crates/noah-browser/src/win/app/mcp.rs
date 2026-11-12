@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use noah_core::address;
 use noah_core::tabs::InsertPosition;
 use noah_core::{TabId, TabState, TransitionCause};
-use noah_mcp::{Reply, Request, TabInfo};
+use noah_mcp::{page, ClickTarget, Config, Reply, Request, TabInfo};
 use noah_webview2::{describe_web_error, EngineError};
 
 use super::super::mcp_bridge::{McpCall, McpResult};
@@ -27,16 +27,16 @@ const AI: TransitionCause = TransitionCause::Ai;
 
 pub(super) struct McpState {
     calls: Receiver<McpCall>,
-    allow_evaluate: bool,
+    config: Config,
     pending: Vec<Pending>,
     next_seq: u64,
 }
 
 impl McpState {
-    pub(super) fn new(calls: Receiver<McpCall>, allow_evaluate: bool) -> Self {
+    pub(super) fn new(calls: Receiver<McpCall>, config: Config) -> Self {
         Self {
             calls,
-            allow_evaluate,
+            config,
             pending: Vec::new(),
             next_seq: 0,
         }
@@ -48,6 +48,14 @@ struct Pending {
     wait: Wait,
     reply: Sender<McpResult>,
     deadline: Instant,
+    /// 포커스 이동이 끝난 뒤 입력할 내용 (`Wait::TypeFocus`).
+    input: Option<TypeInput>,
+}
+
+/// 입력할 내용. 비밀번호일 수 있으므로 `Debug` 를 구현하지 않는다 (로그에 남지 않게).
+struct TypeInput {
+    text: String,
+    submit: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +66,50 @@ enum Wait {
     Script(u64),
     /// 닫기 전 폼 입력 검사 결과를 기다림.
     CloseCheck(u64),
+    /// 클릭할 요소의 좌표를 기다림. 결과가 오면 마우스 이벤트를 보낸다.
+    ClickLocate(u64),
+    /// 스크린샷 전에 뷰포트 크기를 기다림.
+    ShotViewport(u64),
+    /// 좌표 클릭 전에 화면이 그려지기를 기다림.
+    ClickPoint(u64, i32, i32),
+    /// 입력할 요소의 포커스 이동을 기다림. 결과가 오면 텍스트를 넣는다.
+    TypeFocus(u64),
+    /// CDP 호출의 완료를 기다림.
+    Cdp(u64, CdpDone),
 }
+
+impl Wait {
+    fn seq(self) -> Option<u64> {
+        match self {
+            Wait::Navigation => None,
+            Wait::Script(s)
+            | Wait::CloseCheck(s)
+            | Wait::ClickLocate(s)
+            | Wait::ShotViewport(s)
+            | Wait::ClickPoint(s, _, _)
+            | Wait::TypeFocus(s)
+            | Wait::Cdp(s, _) => Some(s),
+        }
+    }
+}
+
+/// CDP 호출이 끝났을 때 돌려줄 응답.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdpDone {
+    Message(&'static str),
+    Screenshot,
+}
+
+const EVALUATE: &str = "Runtime.evaluate";
+
+const NO_PAGE: &str = "The tab has no loaded page (unloaded or still starting). \
+                       Use browser_resume_tab first.";
 
 enum Outcome {
     Reply(Reply),
     Wait(TabId, Wait),
+    /// 포커스 이동을 기다린 뒤 입력한다.
+    WaitInput(TabId, Wait, TypeInput),
 }
 
 impl App {
@@ -85,7 +132,12 @@ impl App {
                 tracing::info!("MCP {line} → 완료");
                 let _ = call.reply.send(Ok(reply));
             }
-            Ok(Outcome::Wait(tab, wait)) => {
+            Ok(outcome @ (Outcome::Wait(..) | Outcome::WaitInput(..))) => {
+                let (tab, wait, input) = match outcome {
+                    Outcome::WaitInput(tab, wait, input) => (tab, wait, Some(input)),
+                    Outcome::Wait(tab, wait) => (tab, wait, None),
+                    Outcome::Reply(_) => unreachable!("위 패턴에서 걸러짐"),
+                };
                 tracing::info!("MCP {line} → 대기 ({wait:?})");
                 if let Some(mcp) = self.mcp.as_mut() {
                     mcp.pending.push(Pending {
@@ -93,6 +145,7 @@ impl App {
                         wait,
                         reply: call.reply,
                         deadline: Instant::now() + UI_TIMEOUT,
+                        input,
                     });
                 }
                 self.mcp_refresh_protection();
@@ -189,11 +242,57 @@ impl App {
                 self.mcp_script(id, GET_TEXT_JS, Wait::Script)
             }
             Request::Evaluate { tab, script } => {
-                if !self.mcp.as_ref().is_some_and(|m| m.allow_evaluate) {
+                if !self.mcp.as_ref().is_some_and(|m| m.config.allow_evaluate) {
                     return Err("browser_evaluate is disabled".to_owned());
                 }
                 let id = self.mcp_tab(tab)?;
                 self.mcp_script(id, &script, Wait::Script)
+            }
+            Request::ListElements { tab } => {
+                let id = self.mcp_tab(tab)?;
+                self.mcp_script(id, page::LIST_ELEMENTS_JS, Wait::Script)
+            }
+            Request::Screenshot { tab } => {
+                let id = self.mcp_tab(tab)?;
+                self.mcp_require_visible(id, "browser_screenshot")?;
+                // 먼저 뷰포트 크기와 배율을 구하고, 그 영역을 CSS 픽셀 크기로 찍는다.
+                let calls = [(EVALUATE, page::viewport_params())];
+                let wait = self.mcp_cdp(id, &calls, Wait::ShotViewport)?;
+                Ok(Outcome::Wait(id, wait))
+            }
+            Request::Click { tab, target } => {
+                self.mcp_require_input()?;
+                let id = self.mcp_tab(tab)?;
+                self.mcp_require_visible(id, "browser_click")?;
+                // 먼저 화면이 그려지기를 기다리고(요소 위치도 이때 구한다), 그 다음 마우스 이벤트를 보낸다.
+                let wait = match target {
+                    ClickTarget::Selector(selector) => {
+                        let calls = [(EVALUATE, page::locate_params(&selector))];
+                        self.mcp_cdp(id, &calls, Wait::ClickLocate)?
+                    }
+                    ClickTarget::Point { x, y } => {
+                        let calls = [(EVALUATE, page::frame_params())];
+                        self.mcp_cdp(id, &calls, |s| Wait::ClickPoint(s, x, y))?
+                    }
+                };
+                Ok(Outcome::Wait(id, wait))
+            }
+            Request::Type {
+                tab,
+                selector,
+                text,
+                clear,
+                submit,
+            } => {
+                self.mcp_require_input()?;
+                let id = self.mcp_tab(tab)?;
+                self.mcp_require_visible(id, "browser_type")?;
+                let params = match selector {
+                    Some(selector) => page::focus_params(&selector, clear),
+                    None => page::frame_params(),
+                };
+                let wait = self.mcp_cdp(id, &[(EVALUATE, params)], Wait::TypeFocus)?;
+                Ok(Outcome::WaitInput(id, wait, TypeInput { text, submit }))
             }
             Request::SuspendTab { tab } => {
                 let id = self.mcp_tab(Some(tab))?;
@@ -256,34 +355,82 @@ impl App {
 
     pub(super) fn mcp_on_script(&mut self, seq: u64, result: Result<String, EngineError>) {
         let Some(mcp) = self.mcp.as_mut() else { return };
-        let Some(index) = mcp
-            .pending
-            .iter()
-            .position(|p| matches!(p.wait, Wait::Script(s) | Wait::CloseCheck(s) if s == seq))
-        else {
+        let Some(index) = mcp.pending.iter().position(|p| p.wait.seq() == Some(seq)) else {
             return; // 이미 시간 초과로 정리됨
         };
-        let pending = mcp.pending.remove(index);
+        let mut pending = mcp.pending.remove(index);
         // 닫기 전에 이 호출이 걸어 둔 AI 작업 보호를 푼다.
         self.mcp_refresh_protection();
-        let reply = match pending.wait {
-            Wait::CloseCheck(_) => {
-                let dirty = result.is_ok_and(|json| json.trim() == "true");
-                if dirty {
-                    Err("The tab has unsaved form input and was not closed".to_owned())
-                } else {
-                    self.close_tab_as(pending.tab, AI)
-                        .map(|()| Reply::Message(format!("Closed {}", pending.tab)))
-                }
+        let tab = pending.tab;
+        let result = result.map_err(|e| format!("The page did not respond: {e}"));
+        // 다음 단계가 있는 호출은 새 대기로 바꿔 다시 넣는다.
+        let next = match pending.wait {
+            Wait::ClickLocate(_) => Some(
+                result
+                    .as_deref()
+                    .map_err(Clone::clone)
+                    .and_then(page::parse_point)
+                    .and_then(|(x, y)| self.mcp_click_at(tab, x, y)),
+            ),
+            Wait::ShotViewport(_) => Some(
+                result
+                    .as_deref()
+                    .map_err(Clone::clone)
+                    .and_then(page::screenshot_params)
+                    .and_then(|params| {
+                        let calls = [("Page.captureScreenshot", params)];
+                        self.mcp_cdp(tab, &calls, |s| Wait::Cdp(s, CdpDone::Screenshot))
+                    }),
+            ),
+            Wait::ClickPoint(_, x, y) => Some(
+                result
+                    .as_deref()
+                    .map_err(Clone::clone)
+                    .and_then(page::parse_ok)
+                    .and_then(|()| self.mcp_click_at(tab, x, y)),
+            ),
+            Wait::TypeFocus(_) => {
+                let input = pending.input.take();
+                Some(
+                    result
+                        .as_deref()
+                        .map_err(Clone::clone)
+                        .and_then(page::parse_ok)
+                        .and_then(|()| input.ok_or_else(|| "Nothing to type".to_owned()))
+                        .and_then(|input| self.mcp_insert_text(tab, &input)),
+                )
             }
-            _ => result
-                .map(Reply::ScriptValue)
-                .map_err(|e| format!("Script failed: {e}")),
+            _ => None,
+        };
+        let reply = match next {
+            Some(Ok(wait)) => {
+                pending.wait = wait;
+                if let Some(mcp) = self.mcp.as_mut() {
+                    mcp.pending.push(pending);
+                }
+                self.mcp_refresh_protection();
+                return;
+            }
+            Some(Err(e)) => Err(e),
+            None => match pending.wait {
+                Wait::CloseCheck(_) => {
+                    if result.is_ok_and(|json| json.trim() == "true") {
+                        Err("The tab has unsaved form input and was not closed".to_owned())
+                    } else {
+                        self.close_tab_as(tab, AI)
+                            .map(|()| Reply::Message(format!("Closed {tab}")))
+                    }
+                }
+                Wait::Cdp(_, CdpDone::Screenshot) => result.map(Reply::Screenshot),
+                Wait::Cdp(_, CdpDone::Message(what)) => {
+                    result.map(|_| Reply::Message(format!("{what} in {tab}")))
+                }
+                _ => result.map(Reply::ScriptValue),
+            },
         };
         tracing::info!(
-            "MCP 대기 {:?} {} → {}",
+            "MCP 대기 {:?} {tab} → {}",
             pending.wait,
-            pending.tab,
             if reply.is_ok() { "완료" } else { "실패" }
         );
         let _ = pending.reply.send(reply);
@@ -322,6 +469,90 @@ impl App {
                 tab.protection_mut().ai_task = busy;
             }
         }
+    }
+
+    // ── 입력 / CDP ─────────────────────────────────────────────────────
+
+    fn mcp_require_input(&self) -> Result<(), String> {
+        if self.mcp.as_ref().is_some_and(|m| m.config.read_only) {
+            return Err("Input tools are disabled (--mcp-read-only)".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 숨겨진 WebView 는 마우스/키 입력을 버리고 화면 캡처도 끝나지 않을 수 있다.
+    /// 성공한 것처럼 응답하거나 시간 초과까지 기다리지 않도록 미리 거부한다.
+    fn mcp_require_visible(&self, id: TabId, tool: &str) -> Result<(), String> {
+        if self.tabs.active_id() != Some(id) {
+            return Err(format!(
+                "{tool} needs the tab in front. Call browser_activate_tab first."
+            ));
+        }
+        if self.minimized {
+            return Err(format!(
+                "{tool} does not work while the window is minimized"
+            ));
+        }
+        if self.webview(id).is_none() {
+            return Err(NO_PAGE.to_owned());
+        }
+        Ok(())
+    }
+
+    fn mcp_next_seq(&mut self) -> Result<u64, String> {
+        let mcp = self.mcp.as_mut().ok_or("MCP is not enabled")?;
+        mcp.next_seq += 1;
+        Ok(mcp.next_seq)
+    }
+
+    /// CDP 메서드를 순서대로 호출하고 마지막 호출의 완료를 기다린다.
+    fn mcp_cdp(
+        &mut self,
+        id: TabId,
+        calls: &[(&str, String)],
+        wait: impl FnOnce(u64) -> Wait,
+    ) -> Result<Wait, String> {
+        let seq = self.mcp_next_seq()?;
+        let webview = self.webview(id).ok_or(NO_PAGE)?;
+        let last = calls.len().saturating_sub(1);
+        for (index, (method, params)) in calls.iter().enumerate() {
+            let requested = if index == last {
+                webview.call_cdp(method, params, move |result| {
+                    post_event(AppEvent::McpScript(seq, result));
+                })
+            } else {
+                let name = (*method).to_owned();
+                webview.call_cdp(method, params, move |result| {
+                    if let Err(e) = result {
+                        tracing::debug!("CDP {name} 실패: {e}");
+                    }
+                })
+            };
+            requested.map_err(|e| e.to_string())?;
+        }
+        Ok(wait(seq))
+    }
+
+    /// 뷰포트 좌표에 실제 마우스 클릭(이동 → 누름 → 뗌)을 보낸다.
+    fn mcp_click_at(&mut self, id: TabId, x: i32, y: i32) -> Result<Wait, String> {
+        const METHOD: &str = "Input.dispatchMouseEvent";
+        let calls = [
+            (METHOD, page::mouse_params("mouseMoved", x, y)),
+            (METHOD, page::mouse_params("mousePressed", x, y)),
+            (METHOD, page::mouse_params("mouseReleased", x, y)),
+        ];
+        self.mcp_cdp(id, &calls, |s| Wait::Cdp(s, CdpDone::Message("Clicked")))
+    }
+
+    /// 포커스가 있는 요소에 텍스트를 넣고, 요청했으면 Enter 를 누른다.
+    fn mcp_insert_text(&mut self, id: TabId, input: &TypeInput) -> Result<Wait, String> {
+        const KEY: &str = "Input.dispatchKeyEvent";
+        let mut calls = vec![("Input.insertText", page::insert_text_params(&input.text))];
+        if input.submit {
+            calls.push((KEY, page::enter_key_params(true)));
+            calls.push((KEY, page::enter_key_params(false)));
+        }
+        self.mcp_cdp(id, &calls, |s| Wait::Cdp(s, CdpDone::Message("Typed")))
     }
 
     // ── 도우미 ─────────────────────────────────────────────────────────

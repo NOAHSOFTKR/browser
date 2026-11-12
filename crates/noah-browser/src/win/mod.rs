@@ -65,7 +65,7 @@ pub enum AppEvent {
     SuspendDone(TabId, Result<bool, EngineError>),
     /// 폼 입력 검사 완료. 두 번째 값은 검사 후 전환하려던 상태, 결과는 스크립트의 JSON 값.
     FormCheckDone(TabId, noah_core::TabState, Result<String, EngineError>),
-    /// MCP 호출이 요청한 스크립트의 결과. 첫 값은 대기 번호.
+    /// MCP 호출이 요청한 스크립트 또는 CDP 호출의 결과. 첫 값은 대기 번호.
     McpScript(u64, Result<String, EngineError>),
     Command(Command),
 }
@@ -207,10 +207,11 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
     if args.mcp {
         let config = noah_mcp::Config {
             allow_evaluate: args.mcp_allow_evaluate,
+            read_only: args.mcp_read_only,
         };
         match mcp_bridge::start(hwnd, config) {
             Ok(calls) => {
-                with_app(|app| app.enable_mcp(calls, config.allow_evaluate));
+                with_app(|app| app.enable_mcp(calls, config));
             }
             Err(e) => tracing::error!("MCP 서버 스레드를 시작할 수 없습니다: {e}"),
         }
@@ -234,6 +235,8 @@ struct Args {
     mcp: bool,
     /// `--mcp-allow-evaluate`: 임의 스크립트 실행 도구(`browser_evaluate`)도 허용한다.
     mcp_allow_evaluate: bool,
+    /// `--mcp-read-only`: 페이지를 조작하는 도구(`browser_click`, `browser_type`)를 끈다.
+    mcp_read_only: bool,
 }
 
 impl Args {
@@ -243,6 +246,7 @@ impl Args {
             match arg.as_str() {
                 "--mcp" => parsed.mcp = true,
                 "--mcp-allow-evaluate" => parsed.mcp_allow_evaluate = true,
+                "--mcp-read-only" => parsed.mcp_read_only = true,
                 other if other.starts_with("--") => {
                     tracing::warn!("알 수 없는 옵션 무시: {other}");
                 }
