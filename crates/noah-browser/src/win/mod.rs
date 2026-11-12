@@ -60,6 +60,8 @@ pub enum AppEvent {
     Engine(TabId, EngineEvent),
     /// `TrySuspend` 완료. `Ok(false)` 는 Runtime 이 절전을 거부했음을 뜻한다.
     SuspendDone(TabId, Result<bool, EngineError>),
+    /// 폼 입력 검사 완료. 두 번째 값은 검사 후 전환하려던 상태, 결과는 스크립트의 JSON 값.
+    FormCheckDone(TabId, noah_core::TabState, Result<String, EngineError>),
     Command(Command),
 }
 

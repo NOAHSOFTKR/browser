@@ -32,6 +32,45 @@ use crate::commands::{command_for_chord, Command};
 const MEMORY_TIMER_ID: usize = 1;
 const MEMORY_INTERVAL_MS: u32 = 5_000;
 
+/// 사용자가 바꾼 폼 입력이 있는지 검사하는 스크립트. `true`/`false` 를 돌려준다.
+/// 페이지에 리스너를 심지 않고, 현재 값과 HTML 에 적힌 기본값을 비교하기만 한다.
+/// 한계: 최상위 문서만 본다 (iframe, `contenteditable` 편집기는 감지하지 못함).
+/// 스크립트로 값을 채우는 페이지는 입력이 없어도 `true` 가 될 수 있다 (언로드하지 않는 쪽으로 틀림).
+const FORM_CHECK_JS: &str = r#"(function () {
+  try {
+    var els = document.querySelectorAll('input, textarea, select');
+    for (var i = 0; i < els.length; i++) {
+      var e = els[i];
+      if (e.disabled || e.readOnly) continue;
+      var type = (e.type || '').toLowerCase();
+      if (e.tagName === 'SELECT') {
+        var opts = e.options;
+        if (e.multiple) {
+          for (var j = 0; j < opts.length; j++) {
+            if (opts[j].selected !== opts[j].defaultSelected) return true;
+          }
+        } else {
+          var def = 0;
+          for (var k = 0; k < opts.length; k++) {
+            if (opts[k].defaultSelected) { def = k; break; }
+          }
+          if (opts.length > 0 && e.selectedIndex !== def) return true;
+        }
+      } else if (type === 'checkbox' || type === 'radio') {
+        if (e.checked !== e.defaultChecked) return true;
+      } else if (type === 'file') {
+        if (e.files && e.files.length > 0) return true;
+      } else if (type === 'hidden' || type === 'submit' || type === 'button' ||
+                 type === 'reset' || type === 'image') {
+        continue;
+      } else if (e.value !== e.defaultValue) {
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+})()"#;
+
 /// 자동 절전/언로드 정책. 설정 화면이 생기기 전까지는 기본값과 환경 변수로만 정한다.
 #[derive(Debug, Clone, Copy)]
 struct PowerPolicy {
@@ -84,6 +123,8 @@ struct EngineEntry {
     loading: bool,
     can_go_back: bool,
     can_go_forward: bool,
+    /// 폼 입력 검사 결과를 기다리는 중 (중복 요청 방지).
+    form_check_pending: bool,
 }
 
 impl EngineEntry {
@@ -93,6 +134,7 @@ impl EngineEntry {
             loading: false,
             can_go_back: false,
             can_go_forward: false,
+            form_check_pending: false,
         }
     }
 
@@ -219,6 +261,9 @@ impl App {
             AppEvent::EngineReady(id, result) => self.on_engine_ready(id, result),
             AppEvent::Engine(id, event) => self.on_engine_event(id, event),
             AppEvent::SuspendDone(id, result) => self.on_suspend_done(id, result),
+            AppEvent::FormCheckDone(id, target, result) => {
+                self.on_form_check_done(id, target, result);
+            }
             AppEvent::Command(cmd) => self.execute(cmd),
         }
     }
@@ -564,6 +609,18 @@ impl App {
                 }
                 self.update_tab_item(id);
             }
+            EngineEvent::DownloadsChanged(downloading) => {
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    if tab.protection().downloading != downloading {
+                        tab.protection_mut().downloading = downloading;
+                        if downloading {
+                            tracing::info!("{id} 다운로드 시작: 끝날 때까지 언로드하지 않습니다");
+                        } else {
+                            tracing::info!("{id} 다운로드 종료");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -573,6 +630,10 @@ impl App {
             .activate(id, TransitionCause::User, Instant::now())
         {
             Ok(activation) => {
+                // 화면에 있는 동안에는 입력 상태가 계속 바뀐다. 다시 숨겨진 뒤 검사한다.
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    tab.protection_mut().form_input = false;
+                }
                 if let Some((previous, action)) = activation.previous {
                     self.apply_engine_action(previous, action);
                 }
@@ -733,13 +794,14 @@ impl App {
                 if self.is_busy(id) {
                     continue;
                 }
-                match self
-                    .tabs
-                    .set_background_state(id, TabState::Unloaded, POLICY, now)
-                {
-                    Ok(action) => self.apply_engine_action(id, action),
-                    Err(e) => tracing::debug!("{id} 언로드 불가: {e}"),
+                // 실행 중인 페이지는 입력 중인 폼이 있는지 먼저 검사한다. 절전된 탭은 절전 직전의
+                // 검사 결과가 그대로 유효하다 (스크립트와 입력이 멈춰 있으므로).
+                let idle = self.tabs.get(id).map(|t| t.state()) == Some(TabState::Idle);
+                if idle && self.webview(id).is_some() {
+                    self.start_form_check(id, TabState::Unloaded);
+                    continue;
                 }
+                self.apply_policy_state(id, TabState::Unloaded);
             }
         }
         if let Some(min_idle) = self.policy.suspend_after {
@@ -751,15 +813,73 @@ impl App {
                 if self.is_busy(id) || self.webview(id).is_none() {
                     continue;
                 }
-                match self
-                    .tabs
-                    .set_background_state(id, TabState::Suspended, POLICY, now)
-                {
-                    Ok(action) => self.apply_engine_action(id, action),
-                    Err(e) => tracing::debug!("{id} 절전 불가: {e}"),
-                }
+                // 절전하면 스크립트를 실행할 수 없으므로, 그 전에 폼 입력 여부를 기록해 둔다.
+                self.start_form_check(id, TabState::Suspended);
             }
         }
+    }
+
+    fn apply_policy_state(&mut self, id: TabId, target: TabState) {
+        match self
+            .tabs
+            .set_background_state(id, target, TransitionCause::Policy, Instant::now())
+        {
+            Ok(action) => self.apply_engine_action(id, action),
+            Err(e) => tracing::debug!("{id} {target} 전환 불가: {e}"),
+        }
+    }
+
+    /// 폼 입력 검사를 요청한다. 결과가 오면 보호 플래그를 갱신한 뒤 `target` 전환을 시도한다.
+    fn start_form_check(&mut self, id: TabId, target: TabState) {
+        if self.engines.get(&id).is_none_or(|e| e.form_check_pending) {
+            return;
+        }
+        let requested = match self.webview(id) {
+            Some(w) => w.execute_script(FORM_CHECK_JS, move |result| {
+                post_event(AppEvent::FormCheckDone(id, target, result));
+            }),
+            None => return,
+        };
+        match requested {
+            Ok(()) => {
+                if let Some(entry) = self.engines.get_mut(&id) {
+                    entry.form_check_pending = true;
+                }
+            }
+            // 검사할 수 없는 문서: 결과를 모르는 것으로 보고 그대로 진행한다.
+            Err(e) => self.on_form_check_done(id, target, Err(e)),
+        }
+    }
+
+    fn on_form_check_done(
+        &mut self,
+        id: TabId,
+        target: TabState,
+        result: Result<String, EngineError>,
+    ) {
+        if let Some(entry) = self.engines.get_mut(&id) {
+            entry.form_check_pending = false;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return;
+        };
+        // 검사하는 사이 탭이 다시 쓰이기 시작했거나 이미 다른 상태가 되었으면 버린다.
+        if tab.state() != TabState::Idle {
+            return;
+        }
+        // 스크립트를 실행할 수 없는 문서(오류 페이지 등)는 입력이 없는 것으로 본다.
+        let dirty = match result {
+            Ok(json) => json.trim() == "true",
+            Err(e) => {
+                tracing::debug!("{id} 폼 입력 검사 실패: {e}");
+                false
+            }
+        };
+        if dirty && !tab.protection().form_input {
+            tracing::info!("{id} 입력 중인 폼 감지: 자동 언로드하지 않습니다");
+        }
+        tab.protection_mut().form_input = dirty;
+        self.apply_policy_state(id, target);
     }
 
     /// 엔진 생성 중이거나 페이지를 불러오는 중인 탭은 자동 정책 대상에서 뺀다.

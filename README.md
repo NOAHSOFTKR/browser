@@ -92,7 +92,8 @@ cargo build --release -p noah-browser --target x86_64-pc-windows-gnu
 
 오래 쓰지 않은 백그라운드 탭은 자동으로 절전(기본 5분, 탭 라벨 `‖`)되고, 더 지나면 언로드(기본 30분, 탭 라벨 `○`)됩니다.
 언로드된 탭을 다시 선택하면 저장된 URL 을 새로 불러옵니다 (스크롤 위치, 폼 입력, 뒤로/앞으로 기록은 복원되지 않음).
-소리를 재생 중인 탭은 대상에서 빠집니다. 환경 변수 `NOAH_SUSPEND_SECS`, `NOAH_UNLOAD_SECS` (초, `0` 이면 끔)로 시간을 바꿀 수 있습니다.
+소리를 재생 중인 탭은 대상에서 빠지고, 값을 바꾼 폼이 있거나 다운로드가 진행 중인 탭은 절전만 하고 언로드하지 않습니다
+(iframe 안의 폼과 `contenteditable` 편집기는 감지하지 못합니다). 환경 변수 `NOAH_SUSPEND_SECS`, `NOAH_UNLOAD_SECS` (초, `0` 이면 끔)로 시간을 바꿀 수 있습니다.
 
 로그 수준은 환경 변수 `NOAH_LOG=error|warn|info|debug|trace` (기본 `info`)로 바꿀 수 있습니다.
 `trace` 에서는 5초마다 프로세스 종류별 메모리 상세가 기록됩니다.
