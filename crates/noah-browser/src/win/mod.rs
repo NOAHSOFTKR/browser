@@ -8,6 +8,7 @@
 //! 상태에서만 띄운다 ([`app::App::take_dialog`]).
 
 mod app;
+mod mcp_bridge;
 mod ui;
 
 use std::cell::{Cell, RefCell};
@@ -52,6 +53,8 @@ const WINDOW_CLASS: windows::core::PCWSTR = w!("NoahsoftBrowserFrame");
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 /// 재진입으로 미뤄진 레이아웃 재계산.
 pub const WM_APP_RELAYOUT: u32 = WM_APP + 2;
+/// MCP 스레드가 도구 호출을 채널에 넣었다는 신호.
+pub const WM_APP_MCP: u32 = WM_APP + 3;
 
 /// UI 스레드로 전달되는 비동기 이벤트.
 pub enum AppEvent {
@@ -62,6 +65,8 @@ pub enum AppEvent {
     SuspendDone(TabId, Result<bool, EngineError>),
     /// 폼 입력 검사 완료. 두 번째 값은 검사 후 전환하려던 상태, 결과는 스크립트의 JSON 값.
     FormCheckDone(TabId, noah_core::TabState, Result<String, EngineError>),
+    /// MCP 호출이 요청한 스크립트의 결과. 첫 값은 대기 번호.
+    McpScript(u64, Result<String, EngineError>),
     Command(Command),
 }
 
@@ -183,9 +188,10 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
     ADDRESS_HWND.set(app.address_hwnd());
     APP.with(|a| *a.borrow_mut() = Some(app));
 
-    // 명령줄 첫 인자를 시작 URL 로 사용한다 (주소창 입력과 같은 검증을 거친다).
-    let start_url = std::env::args()
-        .nth(1)
+    // 옵션이 아닌 첫 인자를 시작 URL 로 사용한다 (주소창 입력과 같은 검증을 거친다).
+    let args = Args::parse(std::env::args().skip(1));
+    let start_url = args
+        .start
         .and_then(
             |arg| match address::resolve(&arg, address::DEFAULT_SEARCH_TEMPLATE) {
                 Ok(url) => Some(url),
@@ -198,6 +204,17 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
         .unwrap_or_else(|| "about:blank".to_owned());
 
     with_app(|app| app.start(&start_url));
+    if args.mcp {
+        let config = noah_mcp::Config {
+            allow_evaluate: args.mcp_allow_evaluate,
+        };
+        match mcp_bridge::start(hwnd, config) {
+            Ok(calls) => {
+                with_app(|app| app.enable_mcp(calls, config.allow_evaluate));
+            }
+            Err(e) => tracing::error!("MCP 서버 스레드를 시작할 수 없습니다: {e}"),
+        }
+    }
     // SAFETY: 유효한 창 핸들.
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
@@ -206,6 +223,38 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
     flush_dialog();
 
     message_loop()
+}
+
+/// 명령줄 인자.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Args {
+    start: Option<String>,
+    /// `--mcp`: 표준 입출력으로 MCP 서버를 연다. 이 옵션을 준 사람(MCP 클라이언트 설정을 쓴 사용자)이
+    /// AI 제어를 허용한 것으로 본다. 기본은 꺼짐.
+    mcp: bool,
+    /// `--mcp-allow-evaluate`: 임의 스크립트 실행 도구(`browser_evaluate`)도 허용한다.
+    mcp_allow_evaluate: bool,
+}
+
+impl Args {
+    fn parse(args: impl Iterator<Item = String>) -> Self {
+        let mut parsed = Self::default();
+        for arg in args {
+            match arg.as_str() {
+                "--mcp" => parsed.mcp = true,
+                "--mcp-allow-evaluate" => parsed.mcp_allow_evaluate = true,
+                other if other.starts_with("--") => {
+                    tracing::warn!("알 수 없는 옵션 무시: {other}");
+                }
+                _ => {
+                    if parsed.start.is_none() {
+                        parsed.start = Some(arg);
+                    }
+                }
+            }
+        }
+        parsed
+    }
 }
 
 fn create_main_window() -> WinResult<HWND> {
@@ -386,6 +435,12 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         },
         Err(_) => {
             // 재진입: 레이아웃 관련 메시지는 나중에 다시 처리하도록 게시한다.
+            if msg == WM_APP_MCP {
+                // SAFETY: 유효한 창 핸들.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_MCP, WPARAM(0), LPARAM(0));
+                }
+            }
             if msg == windows::Win32::UI::WindowsAndMessaging::WM_SIZE || msg == WM_APP_RELAYOUT {
                 // SAFETY: 유효한 창 핸들.
                 unsafe {

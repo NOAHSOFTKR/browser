@@ -18,6 +18,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+noah-mcp.workspace = true
 noah-webview2.workspace = true
 windows-core.workspace = true
 

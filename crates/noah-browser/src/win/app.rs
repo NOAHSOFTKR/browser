@@ -1,5 +1,7 @@
 //! 브라우저 앱 상태와 동작. Core 의 결정(탭 상태/엔진 동작)을 WebView2 어댑터 호출로 옮긴다.
 
+mod mcp;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -26,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::ui::{self, Controls, Fonts};
-use super::{post_event, AppEvent, APP_NAME, WM_APP_RELAYOUT};
+use super::{post_event, AppEvent, APP_NAME, WM_APP_MCP, WM_APP_RELAYOUT};
 use crate::commands::{command_for_chord, Command};
 
 const MEMORY_TIMER_ID: usize = 1;
@@ -163,6 +165,8 @@ pub struct App {
     /// 창이 비활성화될 때 주소창에 포커스가 있었는가 (재활성화 시 복원).
     address_focused_on_deactivate: bool,
     policy: PowerPolicy,
+    /// MCP 가 켜져 있을 때만 `Some` (`--mcp`).
+    mcp: Option<mcp::McpState>,
 }
 
 impl App {
@@ -191,6 +195,7 @@ impl App {
             pending_dialog: None,
             address_focused_on_deactivate: false,
             policy: PowerPolicy::from_env(),
+            mcp: None,
         };
         tracing::info!("자동 절전/언로드 정책: {:?}", app.policy);
         app.relayout();
@@ -199,6 +204,17 @@ impl App {
 
     pub fn address_hwnd(&self) -> HWND {
         self.controls.address
+    }
+
+    /// MCP 도구 호출을 받기 시작한다. 창 제목에 표시하여 사용자가 알 수 있게 한다.
+    pub fn enable_mcp(
+        &mut self,
+        calls: std::sync::mpsc::Receiver<super::mcp_bridge::McpCall>,
+        allow_evaluate: bool,
+    ) {
+        tracing::info!("MCP 사용 (browser_evaluate 허용: {allow_evaluate})");
+        self.mcp = Some(mcp::McpState::new(calls, allow_evaluate));
+        self.update_window_title();
     }
 
     pub fn take_dialog(&mut self) -> Option<(String, bool)> {
@@ -264,6 +280,7 @@ impl App {
             AppEvent::FormCheckDone(id, target, result) => {
                 self.on_form_check_done(id, target, result);
             }
+            AppEvent::McpScript(seq, result) => self.mcp_on_script(seq, result),
             AppEvent::Command(cmd) => self.execute(cmd),
         }
     }
@@ -354,8 +371,14 @@ impl App {
                 }
                 None
             }
+            WM_APP_MCP => {
+                self.drain_mcp();
+                Some(LRESULT(0))
+            }
             WM_TIMER if wparam.0 == MEMORY_TIMER_ID => {
                 self.run_power_policy();
+                // 깨우는 메시지를 놓친 경우의 보완과 시간 초과 정리.
+                self.drain_mcp();
                 if !self.minimized {
                     self.update_memory();
                 }
@@ -561,6 +584,7 @@ impl App {
                 if !success {
                     tracing::info!("{id} 내비게이션 실패: 상태 {web_error_status}");
                 }
+                self.mcp_on_navigation(id, success, web_error_status);
             }
             EngineEvent::NewWindowRequested {
                 uri,
@@ -645,28 +669,36 @@ impl App {
     }
 
     fn close_tab(&mut self, id: TabId) {
-        match self.tabs.close(id, TransitionCause::User, Instant::now()) {
-            Ok(closure) => {
-                self.apply_engine_action(id, closure.action);
-                // 언로드/생성 중/실패 상태였더라도 항목은 제거한다.
-                self.engines.remove(&id);
-                tracing::info!("탭 닫기 {id} (남은 탭 {}개)", self.tabs.len());
-                if let Some((next, action)) = closure.activated {
-                    self.apply_engine_action(next, action);
-                }
-                if self.tabs.is_empty() {
-                    // 마지막 탭을 닫으면 창을 닫는다 (Chrome/Edge 와 같은 동작).
-                    // SAFETY: 유효한 창 핸들. 빌림이 끝난 뒤 처리되도록 게시한다.
-                    unsafe {
-                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    return;
-                }
-                self.rebuild_tab_strip();
-                self.on_active_changed();
-            }
-            Err(e) => self.set_status(&e.to_string()),
+        if let Err(e) = self.close_tab_as(id, TransitionCause::User) {
+            self.set_status(&e);
         }
+    }
+
+    /// `cause` 주체의 요청으로 탭을 닫는다. 보호 조건에 걸리면 닫지 않고 사유를 돌려준다.
+    fn close_tab_as(&mut self, id: TabId, cause: TransitionCause) -> Result<(), String> {
+        let closure = self
+            .tabs
+            .close(id, cause, Instant::now())
+            .map_err(|e| e.to_string())?;
+        self.mcp_on_tab_closed(id);
+        self.apply_engine_action(id, closure.action);
+        // 언로드/생성 중/실패 상태였더라도 항목은 제거한다.
+        self.engines.remove(&id);
+        tracing::info!("탭 닫기 {id} (남은 탭 {}개)", self.tabs.len());
+        if let Some((next, action)) = closure.activated {
+            self.apply_engine_action(next, action);
+        }
+        if self.tabs.is_empty() {
+            // 마지막 탭을 닫으면 창을 닫는다 (Chrome/Edge 와 같은 동작).
+            // SAFETY: 유효한 창 핸들. 빌림이 끝난 뒤 처리되도록 게시한다.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
+        self.rebuild_tab_strip();
+        self.on_active_changed();
+        Ok(())
     }
 
     fn move_active_tab(&mut self, delta: isize) {
@@ -1091,10 +1123,13 @@ impl App {
     }
 
     fn update_window_title(&self) {
-        let title = match self.tabs.active() {
+        let mut title = match self.tabs.active() {
             Some(tab) => format!("{} - {APP_NAME}", tab.display_title()),
             None => APP_NAME.to_owned(),
         };
+        if self.mcp.is_some() {
+            title.push_str(" [AI 제어 연결]");
+        }
         ui::set_text(self.hwnd, &title);
     }
 

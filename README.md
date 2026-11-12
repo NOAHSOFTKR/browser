@@ -8,13 +8,14 @@ Rust 로 작성한 저메모리 Windows 브라우저입니다. 사람이 직접 
 - UI: Win32 네이티브 컨트롤 (UI 를 그리기 위한 별도 WebView 없음)
 - 대상: Windows 10/11, Windows Server (WebView2 Runtime 필요)
 
-> 현재 상태: **Phase 2 진행 중 (자동 절전/언로드 동작)**. 메모리 절감 수치는 아직 측정하지 않았습니다.
+> 현재 상태: **Phase 3 진행 중 (MCP 로 탭 제어 가능)**, Phase 2 일부 항목 남음. 메모리 절감 수치는 아직 측정하지 않았습니다.
 > 검증 범위는 [docs/ROADMAP.md](docs/ROADMAP.md#phase-1-검증-현황)에 정리되어 있습니다.
 
 ## 구성
 
 ```
 crates/
+  noah-mcp/       MCP 서버 (stdio JSON-RPC, 도구 정의). 플랫폼 독립
   noah-core/      엔진/GUI 독립 로직: 탭 상태 머신, 탭 관리, 주소 해석, 메모리 집계, 프로필 경로
   noah-webview2/  WebView2 어댑터 (Windows 전용): 환경 공유, 탭 컨트롤러, 이벤트, 프로세스 메모리
   noah-browser/   실행 파일: Win32 창/컨트롤, 메시지 루프, 단축키, 로깅
@@ -82,6 +83,44 @@ cargo build --release -p noah-browser --target x86_64-pc-windows-gnu
 
 상태 표시줄 오른쪽에 앱 프로세스와 WebView2 프로세스(브라우저/렌더러/GPU/유틸리티)의
 **Private Bytes 합계**를 5초마다 표시합니다. 측정 방식은 [ARCHITECTURE.md](docs/ARCHITECTURE.md#메모리-측정)를 참고하세요.
+
+## AI 에이전트 연결 (MCP)
+
+`--mcp` 옵션으로 실행하면 표준 입출력으로 MCP 서버를 엽니다. AI 에이전트는 사용자가 보고 있는 것과
+**같은 창, 같은 탭**을 제어합니다. 기본은 꺼져 있고, 켜져 있는 동안 창 제목에 `[AI 제어 연결]` 이 붙습니다.
+
+MCP 클라이언트 설정 예 (Claude Code 의 `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "noah-browser": {
+      "command": "C:\path\to\noah-browser.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+| 도구 | 동작 |
+|---|---|
+| `browser_list_tabs` | 탭 목록 (id, URL, 제목, 상태, 로딩 여부) |
+| `browser_new_tab` | 새 탭. URL 을 주면 로드 완료까지 기다림. `background` 로 현재 탭 유지 |
+| `browser_navigate` | 탭을 URL 로 이동하고 로드 완료까지 기다림 |
+| `browser_get_text` | 페이지의 보이는 텍스트 (기본 20,000자까지) |
+| `browser_activate_tab` / `browser_close_tab` | 탭 전환 / 닫기 |
+| `browser_suspend_tab` / `browser_resume_tab` | 백그라운드 탭 절전 / 재개(언로드된 탭은 다시 불러옴) |
+| `browser_evaluate` | 페이지에서 JavaScript 실행. **`--mcp-allow-evaluate` 를 함께 줄 때만** 제공 |
+
+안전장치:
+
+- URL 은 주소창과 같은 규칙으로 검증합니다 (`javascript:`, `file:`, `data:` 차단).
+- 값을 바꾼 폼이 있거나 다운로드 중인 탭, 마지막 탭은 AI 가 닫을 수 없습니다.
+- 모든 도구 호출과 결과(완료/거부/실패)는 로그 파일에 `MCP ...` 로 남습니다. 스크립트 본문은 길이만 기록합니다.
+- 응답을 기다리는 호출이 있는 탭은 자동 절전/언로드 대상에서 빠집니다.
+- MCP 클라이언트가 연결을 끊어도 브라우저는 계속 실행됩니다.
+
+아직 없는 것: 클릭/입력/스크린샷 도구, 도구별 사용자 승인 대화상자, 허용 탭·사이트 제한, 사용자 조작 시 AI 작업 일시 중지.
 
 ## 데이터 위치
 

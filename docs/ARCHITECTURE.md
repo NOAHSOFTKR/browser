@@ -7,7 +7,7 @@
 | 언어 | Rust (edition 2021, MSRV 1.82) | `webview2-com` 0.39 의 MSRV 와 맞춤 |
 | 웹 엔진 | WebView2 (`webview2-com` 0.39.1, `windows` 0.62.2) | WebView2 COM API 를 직접 호출 → TrySuspend, MemoryUsageTargetLevel, 프로세스 정보, CDP 등 저수준 기능을 제한 없이 사용 |
 | GUI | Win32 네이티브 컨트롤 (Tab Control, Button, Edit, Status Bar) | Tauri/wry 는 UI 를 WebView 로 그리므로 페이지용 WebView2 와 별개로 UI 용 WebView2 인스턴스(및 렌더러 프로세스)가 생긴다. 네이티브 컨트롤은 추가 렌더러 프로세스가 없다 |
-| 비동기 런타임 | **Phase 1 에서는 사용하지 않음** | WebView2 는 UI 스레드의 Win32 메시지 루프에서 콜백을 호출한다. Phase 1 에는 별도 I/O 가 없어 Tokio 가 불필요하다. Phase 3 MCP 서버(stdio)에서 도입하여 UI 스레드와 채널로 연결한다 |
+| 비동기 런타임 | **Phase 1 에서는 사용하지 않음** | WebView2 는 UI 스레드의 Win32 메시지 루프에서 콜백을 호출한다. Phase 1 에는 별도 I/O 가 없어 Tokio 가 불필요하다. Phase 3 MCP 서버(stdio)도 요청을 순서대로 하나씩 처리하므로 전용 스레드의 블로킹 읽기로 충분했다. UI 스레드와는 채널과 창 메시지로 연결한다 |
 | 로깅 | `tracing` + `tracing-subscriber`(fmt) | 파일 출력, 기본 기능만 활성화 |
 | 상태 저장 | Phase 1 없음 | 방문 기록/세션 복구(Phase 4)에서 SQLite 또는 파일 기반을 결정 |
 
@@ -152,7 +152,7 @@
 | 명령줄 URL | 주소창과 같은 규칙으로 검증 |
 | 탭 제목에 의한 UI 혼란 | 제목은 텍스트로만 표시, 탭 라벨의 `&` 이스케이프 |
 
-MCP 관련 보안(기본 비활성, 명시적 승인, 탭/프로필 제한, JS 실행 권한, 감사 로그, 웹페이지 지시의 비신뢰 처리)은 Phase 3 에서 구현한다.
+MCP 관련 보안 중 기본 비활성(`--mcp`), JS 실행 권한(`--mcp-allow-evaluate`), 호출 로그, 보호된 탭의 닫기 거부는 구현되었다. 도구별 사용자 승인과 탭/프로필 제한은 아직 없다 (ROADMAP 참고).
 웹페이지 텍스트는 AI 에게 전달할 때 항상 "신뢰할 수 없는 데이터"로 표시하고, MCP 정책 결정은 웹페이지 내용과 무관하게 Core 의 규칙으로만 내린다.
 
 ## 7. unsafe 사용
