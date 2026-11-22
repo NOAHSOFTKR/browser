@@ -11,7 +11,12 @@
 | Windows MSVC 타깃 컴파일 + clippy | ✅ 경고 없음 | `cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc` |
 | Windows GNU 타깃 링크 (실행 파일 생성) | ✅ PE32+ GUI 실행 파일 생성 | `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64) |
 | Windows MSVC 네이티브 fmt·clippy·테스트·릴리스 빌드 (정적 WebView2 로더, 매니페스트 포함) | ✅ 통과 (self-hosted Windows 러너) | `.github/workflows/ci.yml` |
-| 실제 실행: 창 생성, WebView2 초기화, 탐색, 탭, 단축키, 메모리 표시, 종료 정리 | ❌ **미검증** | Windows 에서 수동 확인 필요 |
+| 실제 실행: 창 생성, WebView2 초기화, 탐색, 제목 갱신, 새 탭, 탭 전환, 종료 정리(잔여 `msedgewebview2.exe` 없음) | ✅ 확인 (Windows 11, Runtime 157) | 실행 후 창 제목·프로세스·로그 확인 |
+| 자동 절전 → 언로드 → 복원, 절전 → 재개 | ✅ 확인 (같은 환경) | `NOAH_SUSPEND_SECS=6`, `NOAH_UNLOAD_SECS=20` 으로 실행, 로그와 렌더러 프로세스 수 확인 |
+| 폼 입력 보호(값이 바뀐 폼이 있으면 절전만 하고 언로드하지 않음), 다운로드 보호(끝난 뒤 언로드) | ✅ 확인 (같은 환경) | 로컬 테스트 서버의 폼 페이지와 40초짜리 다운로드로 확인 |
+| MCP: stdio 연결, 도구 8종(+`browser_evaluate`), URL 차단, 폼 보호에 의한 닫기 거부, 절전된 탭 자동 재개, 연결 종료 후 계속 실행 | ✅ 확인 (같은 환경) | Python MCP 클라이언트로 `noah-browser.exe --mcp` 를 띄워 호출 |
+| MCP 클릭/입력/스크린샷: 선택자·좌표 클릭, 덮어쓰기·Enter 입력, 한글 입력, 탭 전환 직후 클릭(8/8), 숨겨진 탭 거부, 배율 125% 에서 스크린샷 좌표 일치 | ✅ 확인 (같은 환경) | 로컬 테스트 페이지에 MCP 로 조작 후 `browser_get_text` 와 스크린샷으로 확인 |
+| 단축키, 뒤로/앞으로, 팝업 차단, 메모리 표시 값의 정확성 | ❌ **미검증** | 아래 체크리스트로 수동 확인 필요 |
 | DPI 변경, 최소화/복원, Segoe MDL2 Assets 미설치 시 대체 글리프 | ❌ **미검증** | |
 | 샌드박스 렌더러 프로세스의 메모리 조회 권한 | ❌ **미검증** | 실패 시 "측정 실패 N" 으로 표시됨 |
 
@@ -41,7 +46,16 @@
 - 창을 닫을 때 입력 중인 폼이 있어도 확인하지 않음
 - GNU 빌드는 `WebView2Loader.dll` 동반 배포 필요, 클래식 컨트롤 스타일
 
-## Phase 2 — 메모리 관리 (다음 작업)
+## Phase 2 — 메모리 관리 (진행 중)
+
+완료: 1 (절전/재개 연결), 2 (언로드/복원), 3 중 유휴 시간 기반 자동 정책
+(기본 절전 5분, 언로드 30분. 환경 변수 `NOAH_SUSPEND_SECS`, `NOAH_UNLOAD_SECS` 로 변경, 0 이면 끔).
+4 중 폼 입력 감지(숨겨진 탭을 절전/언로드하기 직전에 `ExecuteScript` 로 현재 값과 기본값을 비교)와
+다운로드 추적(`DownloadStarting` + `StateChanged`)도 완료.
+남음: 3 의 메모리 임계값·절전 예외 설정·시스템 메모리 압박 감지, 4 의 사용자 종료 시 확인 대화상자, 5, 6, 그리고 7 의 나머지 항목.
+폼 입력 감지의 한계: 최상위 문서만 검사한다 (iframe 과 `contenteditable` 편집기는 감지하지 못함).
+스크립트로 값을 채우는 페이지는 입력이 없어도 보호될 수 있고, 검사 스크립트가 실행되지 않는 문서는 입력이 없는 것으로 본다.
+절전 중 탭에 대한 내비게이션/스크립트 요청은 아직 경로가 없다 (Phase 3 의 MCP 에서 필요).
 
 1. **절전/재개 연결**
    - `EngineAction::Suspend` → `WebViewTab::try_suspend()` 호출, 결과가 실패/거부면 `TabManager::revert_state(id, Idle)`
@@ -65,7 +79,38 @@
 6. **부하 테스트 / 성능 평가 도구** (아래 계획)
 7. Phase 1 미검증 항목 Windows 실기 검증 및 수정
 
-## Phase 3 — AI 통합 (요약)
+## Phase 3 — AI 통합 (진행 중)
+
+완료:
+
+- `noah-mcp` 크레이트: stdio MCP 서버 (JSON-RPC, `initialize` / `tools/list` / `tools/call` / `ping`).
+  요청을 순서대로 하나씩 처리하므로 Tokio 없이 전용 스레드의 블로킹 읽기로 구현했다 (계획에서 바뀐 점).
+  UI 스레드와는 채널 + `WM_APP_MCP` 메시지로 통신한다.
+- `--mcp` 로만 켜짐 (기본 비활성). 창 제목에 표시. 모든 호출을 로그에 기록 (감사 로그).
+- 도구: `browser_list_tabs`, `browser_new_tab`, `browser_close_tab`, `browser_activate_tab`,
+  `browser_navigate`, `browser_get_text`, `browser_suspend_tab`, `browser_resume_tab`.
+  `browser_evaluate` 는 `--mcp-allow-evaluate` 가 있을 때만.
+- AI 요청은 `TransitionCause::Ai` 로 상태 머신을 거친다. 닫기 전에 폼 입력을 검사하고,
+  대기 중인 호출이 있는 탭은 `Protection::ai_task` 로 보호한다. 호출별 시간 제한 40초.
+
+- 페이지 조작: `browser_list_elements`, `browser_click`, `browser_type`, `browser_screenshot`.
+  CDP 를 프로세스 안에서만 호출한다 (`CallDevToolsProtocolMethod`, 원격 디버깅 포트 없음).
+  입력은 `Input.dispatchMouseEvent` / `Input.insertText` / `Input.dispatchKeyEvent` 로 보내 실제 사용자 입력처럼 처리되고,
+  스크린샷은 `Page.captureScreenshot` 을 CSS 픽셀 크기로 찍는다. `--mcp-read-only` 로 클릭/입력을 끌 수 있다.
+  알게 된 점: 숨겨진 WebView 는 마우스/키 입력을 버리고 캡처가 끝나지 않을 수 있어 앞에 있는 탭에서만 허용한다.
+  탭을 앞으로 가져온 직후에도 첫 프레임 전의 클릭이 버려져, 입력 전에 프레임을 기다린다 (최대 300ms).
+
+남음:
+
+- 드래그, 스크롤, 개별 키 입력, 전체 페이지 스크린샷, iframe 안의 요소 선택
+- 사용자 승인 흐름: 처음 연결할 때와 위험 작업(스크립트 실행 등)마다 묻는 대화상자, 출처별 허용 정책
+- 허용 탭/프로필 목록 (지금은 모든 탭이 대상)
+- 사용자 입력 감지 시 AI 작업 일시 중지/취소, 탭별 작업 큐
+- 감사 로그를 별도 파일로 분리
+- 뒤로/앞으로/새로고침 도구, 탭별 다운로드 목록
+
+원래 계획 (참고):
+
 
 - `noah-mcp` 크레이트: Tokio 기반 stdio MCP 서버, UI 스레드와 채널로 통신 (UI 스레드는 Tokio 를 돌리지 않음)
 - MCP 기본 비활성, 사용자 승인 후 활성, 허용 탭/프로필 목록, 감사 로그

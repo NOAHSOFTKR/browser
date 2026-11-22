@@ -1,9 +1,11 @@
 //! 브라우저 앱 상태와 동작. Core 의 결정(탭 상태/엔진 동작)을 WebView2 어댑터 호출로 옮긴다.
 
+mod mcp;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use noah_core::address::{self, DEFAULT_SEARCH_TEMPLATE};
 use noah_core::memory::MemoryReport;
@@ -26,11 +28,79 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::ui::{self, Controls, Fonts};
-use super::{post_event, AppEvent, APP_NAME, WM_APP_RELAYOUT};
+use super::{post_event, AppEvent, APP_NAME, WM_APP_MCP, WM_APP_RELAYOUT};
 use crate::commands::{command_for_chord, Command};
 
 const MEMORY_TIMER_ID: usize = 1;
 const MEMORY_INTERVAL_MS: u32 = 5_000;
+
+/// 사용자가 바꾼 폼 입력이 있는지 검사하는 스크립트. `true`/`false` 를 돌려준다.
+/// 페이지에 리스너를 심지 않고, 현재 값과 HTML 에 적힌 기본값을 비교하기만 한다.
+/// 한계: 최상위 문서만 본다 (iframe, `contenteditable` 편집기는 감지하지 못함).
+/// 스크립트로 값을 채우는 페이지는 입력이 없어도 `true` 가 될 수 있다 (언로드하지 않는 쪽으로 틀림).
+const FORM_CHECK_JS: &str = r#"(function () {
+  try {
+    var els = document.querySelectorAll('input, textarea, select');
+    for (var i = 0; i < els.length; i++) {
+      var e = els[i];
+      if (e.disabled || e.readOnly) continue;
+      var type = (e.type || '').toLowerCase();
+      if (e.tagName === 'SELECT') {
+        var opts = e.options;
+        if (e.multiple) {
+          for (var j = 0; j < opts.length; j++) {
+            if (opts[j].selected !== opts[j].defaultSelected) return true;
+          }
+        } else {
+          var def = 0;
+          for (var k = 0; k < opts.length; k++) {
+            if (opts[k].defaultSelected) { def = k; break; }
+          }
+          if (opts.length > 0 && e.selectedIndex !== def) return true;
+        }
+      } else if (type === 'checkbox' || type === 'radio') {
+        if (e.checked !== e.defaultChecked) return true;
+      } else if (type === 'file') {
+        if (e.files && e.files.length > 0) return true;
+      } else if (type === 'hidden' || type === 'submit' || type === 'button' ||
+                 type === 'reset' || type === 'image') {
+        continue;
+      } else if (e.value !== e.defaultValue) {
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+})()"#;
+
+/// 자동 절전/언로드 정책. 설정 화면이 생기기 전까지는 기본값과 환경 변수로만 정한다.
+#[derive(Debug, Clone, Copy)]
+struct PowerPolicy {
+    /// 이 시간 이상 쓰지 않은 백그라운드 탭을 절전한다. `None` 이면 끔.
+    suspend_after: Option<Duration>,
+    /// 이 시간 이상 쓰지 않은 백그라운드 탭을 언로드한다. `None` 이면 끔.
+    unload_after: Option<Duration>,
+}
+
+impl PowerPolicy {
+    const DEFAULT_SUSPEND_SECS: u64 = 5 * 60;
+    const DEFAULT_UNLOAD_SECS: u64 = 30 * 60;
+
+    /// `NOAH_SUSPEND_SECS` / `NOAH_UNLOAD_SECS` (초, 0 이면 끔)로 기본값을 바꿀 수 있다.
+    fn from_env() -> Self {
+        let read = |name: &str, default: u64| {
+            let secs = std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(default);
+            (secs > 0).then(|| Duration::from_secs(secs))
+        };
+        Self {
+            suspend_after: read("NOAH_SUSPEND_SECS", Self::DEFAULT_SUSPEND_SECS),
+            unload_after: read("NOAH_UNLOAD_SECS", Self::DEFAULT_UNLOAD_SECS),
+        }
+    }
+}
 
 enum EnvState {
     Creating,
@@ -44,6 +114,8 @@ enum EngineSlot {
     /// 컨트롤러 생성 요청을 보냄.
     Creating,
     Ready(WebViewTab),
+    /// 언로드됨: 엔진 인스턴스 없음. 탭을 다시 쓰면 새로 만든다.
+    Unloaded,
     Failed,
 }
 
@@ -53,6 +125,8 @@ struct EngineEntry {
     loading: bool,
     can_go_back: bool,
     can_go_forward: bool,
+    /// 폼 입력 검사 결과를 기다리는 중 (중복 요청 방지).
+    form_check_pending: bool,
 }
 
 impl EngineEntry {
@@ -62,6 +136,7 @@ impl EngineEntry {
             loading: false,
             can_go_back: false,
             can_go_forward: false,
+            form_check_pending: false,
         }
     }
 
@@ -89,6 +164,9 @@ pub struct App {
     pending_dialog: Option<(String, bool)>,
     /// 창이 비활성화될 때 주소창에 포커스가 있었는가 (재활성화 시 복원).
     address_focused_on_deactivate: bool,
+    policy: PowerPolicy,
+    /// MCP 가 켜져 있을 때만 `Some` (`--mcp`).
+    mcp: Option<mcp::McpState>,
 }
 
 impl App {
@@ -116,13 +194,27 @@ impl App {
             search_template: DEFAULT_SEARCH_TEMPLATE.to_owned(),
             pending_dialog: None,
             address_focused_on_deactivate: false,
+            policy: PowerPolicy::from_env(),
+            mcp: None,
         };
+        tracing::info!("자동 절전/언로드 정책: {:?}", app.policy);
         app.relayout();
         Ok(app)
     }
 
     pub fn address_hwnd(&self) -> HWND {
         self.controls.address
+    }
+
+    /// MCP 도구 호출을 받기 시작한다. 창 제목에 표시하여 사용자가 알 수 있게 한다.
+    pub fn enable_mcp(
+        &mut self,
+        calls: std::sync::mpsc::Receiver<super::mcp_bridge::McpCall>,
+        config: noah_mcp::Config,
+    ) {
+        tracing::info!("MCP 사용 ({config:?})");
+        self.mcp = Some(mcp::McpState::new(calls, config));
+        self.update_window_title();
     }
 
     pub fn take_dialog(&mut self) -> Option<(String, bool)> {
@@ -184,6 +276,11 @@ impl App {
             AppEvent::EnvironmentReady(Err(e)) => self.fail_environment(e),
             AppEvent::EngineReady(id, result) => self.on_engine_ready(id, result),
             AppEvent::Engine(id, event) => self.on_engine_event(id, event),
+            AppEvent::SuspendDone(id, result) => self.on_suspend_done(id, result),
+            AppEvent::FormCheckDone(id, target, result) => {
+                self.on_form_check_done(id, target, result);
+            }
+            AppEvent::McpScript(seq, result) => self.mcp_on_script(seq, result),
             AppEvent::Command(cmd) => self.execute(cmd),
         }
     }
@@ -274,7 +371,14 @@ impl App {
                 }
                 None
             }
+            WM_APP_MCP => {
+                self.drain_mcp();
+                Some(LRESULT(0))
+            }
             WM_TIMER if wparam.0 == MEMORY_TIMER_ID => {
+                self.run_power_policy();
+                // 깨우는 메시지를 놓친 경우의 보완과 시간 초과 정리.
+                self.drain_mcp();
                 if !self.minimized {
                     self.update_memory();
                 }
@@ -371,6 +475,13 @@ impl App {
             tracing::debug!("{id} 닫힌 탭의 WebView 를 해제합니다");
             return;
         };
+        let wants_engine = self.tabs.get(id).is_some_and(|t| t.state().has_engine());
+        if !wants_engine {
+            // 생성 중에 탭이 언로드되었다. 만든 WebView 는 여기서 drop 한다.
+            entry.slot = EngineSlot::Unloaded;
+            tracing::debug!("{id} 언로드된 탭의 WebView 를 해제합니다");
+            return;
+        }
         match result {
             Ok(webview) => {
                 entry.slot = EngineSlot::Ready(webview);
@@ -473,6 +584,7 @@ impl App {
                 if !success {
                     tracing::info!("{id} 내비게이션 실패: 상태 {web_error_status}");
                 }
+                self.mcp_on_navigation(id, success, web_error_status);
             }
             EngineEvent::NewWindowRequested {
                 uri,
@@ -521,6 +633,18 @@ impl App {
                 }
                 self.update_tab_item(id);
             }
+            EngineEvent::DownloadsChanged(downloading) => {
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    if tab.protection().downloading != downloading {
+                        tab.protection_mut().downloading = downloading;
+                        if downloading {
+                            tracing::info!("{id} 다운로드 시작: 끝날 때까지 언로드하지 않습니다");
+                        } else {
+                            tracing::info!("{id} 다운로드 종료");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -530,6 +654,10 @@ impl App {
             .activate(id, TransitionCause::User, Instant::now())
         {
             Ok(activation) => {
+                // 화면에 있는 동안에는 입력 상태가 계속 바뀐다. 다시 숨겨진 뒤 검사한다.
+                if let Some(tab) = self.tabs.get_mut(id) {
+                    tab.protection_mut().form_input = false;
+                }
                 if let Some((previous, action)) = activation.previous {
                     self.apply_engine_action(previous, action);
                 }
@@ -541,28 +669,36 @@ impl App {
     }
 
     fn close_tab(&mut self, id: TabId) {
-        match self.tabs.close(id, TransitionCause::User, Instant::now()) {
-            Ok(closure) => {
-                self.apply_engine_action(id, closure.action);
-                // 언로드/생성 중/실패 상태였더라도 항목은 제거한다.
-                self.engines.remove(&id);
-                tracing::info!("탭 닫기 {id} (남은 탭 {}개)", self.tabs.len());
-                if let Some((next, action)) = closure.activated {
-                    self.apply_engine_action(next, action);
-                }
-                if self.tabs.is_empty() {
-                    // 마지막 탭을 닫으면 창을 닫는다 (Chrome/Edge 와 같은 동작).
-                    // SAFETY: 유효한 창 핸들. 빌림이 끝난 뒤 처리되도록 게시한다.
-                    unsafe {
-                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    return;
-                }
-                self.rebuild_tab_strip();
-                self.on_active_changed();
-            }
-            Err(e) => self.set_status(&e.to_string()),
+        if let Err(e) = self.close_tab_as(id, TransitionCause::User) {
+            self.set_status(&e);
         }
+    }
+
+    /// `cause` 주체의 요청으로 탭을 닫는다. 보호 조건에 걸리면 닫지 않고 사유를 돌려준다.
+    fn close_tab_as(&mut self, id: TabId, cause: TransitionCause) -> Result<(), String> {
+        let closure = self
+            .tabs
+            .close(id, cause, Instant::now())
+            .map_err(|e| e.to_string())?;
+        self.mcp_on_tab_closed(id);
+        self.apply_engine_action(id, closure.action);
+        // 언로드/생성 중/실패 상태였더라도 항목은 제거한다.
+        self.engines.remove(&id);
+        tracing::info!("탭 닫기 {id} (남은 탭 {}개)", self.tabs.len());
+        if let Some((next, action)) = closure.activated {
+            self.apply_engine_action(next, action);
+        }
+        if self.tabs.is_empty() {
+            // 마지막 탭을 닫으면 창을 닫는다 (Chrome/Edge 와 같은 동작).
+            // SAFETY: 유효한 창 핸들. 빌림이 끝난 뒤 처리되도록 게시한다.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Ok(());
+        }
+        self.rebuild_tab_strip();
+        self.on_active_changed();
+        Ok(())
     }
 
     fn move_active_tab(&mut self, delta: isize) {
@@ -594,17 +730,199 @@ impl App {
                     entry.slot = EngineSlot::Failed;
                 }
             }
-            EngineAction::Suspend
-            | EngineAction::Resume
-            | EngineAction::ResumeAndShow
-            | EngineAction::Release
-            | EngineAction::Recreate
-            | EngineAction::RecreateAndShow => {
-                // Phase 1 의 UI 는 이 전환을 요청하지 않는다. Phase 2 에서 절전/언로드와 함께 구현한다.
-                tracing::warn!("{id} 엔진 동작 {action:?} 는 아직 구현되지 않았습니다 (Phase 2)");
+            EngineAction::Suspend => self.suspend_engine(id),
+            EngineAction::Resume | EngineAction::ResumeAndShow => {
+                if let Some(w) = self.webview(id) {
+                    if let Err(e) = w.resume() {
+                        tracing::warn!("{id} 재개 실패: {e}");
+                    }
+                }
+                tracing::info!("{id} 절전 해제");
                 self.sync_engine(id);
+                self.update_tab_item(id);
+            }
+            EngineAction::Release => {
+                // drop 시 핸들러 해제와 컨트롤러 Close 가 수행된다. URL/제목은 Core 의 탭에 남는다.
+                if let Some(entry) = self.engines.get_mut(&id) {
+                    *entry = EngineEntry::new(EngineSlot::Unloaded);
+                }
+                tracing::info!("{id} 언로드 (엔진 해제)");
+                self.update_tab_item(id);
+            }
+            EngineAction::Recreate | EngineAction::RecreateAndShow => {
+                tracing::info!("{id} 언로드된 탭 복원");
+                match self.env {
+                    // 준비 완료(`on_engine_ready`) 시 저장된 URL 로 이동하고 상태에 맞게 표시한다.
+                    EnvState::Ready(_) => self.spawn_engine(id),
+                    EnvState::Creating | EnvState::Failed => {
+                        let slot = if matches!(self.env, EnvState::Creating) {
+                            EngineSlot::WaitingEnvironment
+                        } else {
+                            EngineSlot::Failed
+                        };
+                        if let Some(entry) = self.engines.get_mut(&id) {
+                            entry.slot = slot;
+                        }
+                    }
+                }
+                self.update_tab_item(id);
             }
         }
+    }
+
+    // ── 절전 / 언로드 ──────────────────────────────────────────────────
+
+    /// 숨겨진 WebView 에 `TrySuspend` 를 요청한다. 요청할 수 없으면 탭을 IDLE 로 되돌린다.
+    fn suspend_engine(&mut self, id: TabId) {
+        let requested = match self.webview(id) {
+            Some(w) => w.try_suspend(move |result| post_event(AppEvent::SuspendDone(id, result))),
+            None => Err(EngineError::Unsupported("엔진이 준비되지 않은 탭의 절전")),
+        };
+        if let Err(e) = requested {
+            tracing::debug!("{id} 절전 요청 실패: {e}");
+            let _ = self.tabs.revert_state(id, TabState::Idle);
+        }
+    }
+
+    fn on_suspend_done(&mut self, id: TabId, result: Result<bool, EngineError>) {
+        let Some(state) = self.tabs.get(id).map(|t| t.state()) else {
+            return;
+        };
+        let suspended = match result {
+            Ok(suspended) => suspended,
+            Err(e) => {
+                tracing::debug!("{id} 절전 실패: {e}");
+                false
+            }
+        };
+        if state != TabState::Suspended {
+            // 완료를 기다리는 사이 탭이 다시 쓰이기 시작했다. 중지되었다면 풀어 준다.
+            if suspended && state.has_engine() {
+                if let Some(w) = self.webview(id) {
+                    let _ = w.resume();
+                }
+                self.sync_engine(id);
+            }
+            return;
+        }
+        if suspended {
+            tracing::info!("{id} 절전");
+            self.update_tab_item(id);
+        } else {
+            tracing::debug!("{id} Runtime 이 절전을 거부했습니다");
+            let _ = self.tabs.revert_state(id, TabState::Idle);
+        }
+    }
+
+    /// 오래 쓰지 않은 백그라운드 탭을 절전/언로드한다. 보호된 탭과 활성 탭은 Core 가 걸러 낸다.
+    fn run_power_policy(&mut self) {
+        const POLICY: TransitionCause = TransitionCause::Policy;
+        let now = Instant::now();
+        if let Some(min_idle) = self.policy.unload_after {
+            for id in self
+                .tabs
+                .lru_candidates(TabState::Unloaded, POLICY, min_idle, now)
+            {
+                if self.is_busy(id) {
+                    continue;
+                }
+                // 실행 중인 페이지는 입력 중인 폼이 있는지 먼저 검사한다. 절전된 탭은 절전 직전의
+                // 검사 결과가 그대로 유효하다 (스크립트와 입력이 멈춰 있으므로).
+                let idle = self.tabs.get(id).map(|t| t.state()) == Some(TabState::Idle);
+                if idle && self.webview(id).is_some() {
+                    self.start_form_check(id, TabState::Unloaded);
+                    continue;
+                }
+                self.apply_policy_state(id, TabState::Unloaded);
+            }
+        }
+        if let Some(min_idle) = self.policy.suspend_after {
+            for id in self
+                .tabs
+                .lru_candidates(TabState::Suspended, POLICY, min_idle, now)
+            {
+                // 절전은 IDLE 탭만 대상이다 (언로드된 탭은 후보에 들어오지 않는다).
+                if self.is_busy(id) || self.webview(id).is_none() {
+                    continue;
+                }
+                // 절전하면 스크립트를 실행할 수 없으므로, 그 전에 폼 입력 여부를 기록해 둔다.
+                self.start_form_check(id, TabState::Suspended);
+            }
+        }
+    }
+
+    fn apply_policy_state(&mut self, id: TabId, target: TabState) {
+        match self
+            .tabs
+            .set_background_state(id, target, TransitionCause::Policy, Instant::now())
+        {
+            Ok(action) => self.apply_engine_action(id, action),
+            Err(e) => tracing::debug!("{id} {target} 전환 불가: {e}"),
+        }
+    }
+
+    /// 폼 입력 검사를 요청한다. 결과가 오면 보호 플래그를 갱신한 뒤 `target` 전환을 시도한다.
+    fn start_form_check(&mut self, id: TabId, target: TabState) {
+        if self.engines.get(&id).is_none_or(|e| e.form_check_pending) {
+            return;
+        }
+        let requested = match self.webview(id) {
+            Some(w) => w.execute_script(FORM_CHECK_JS, move |result| {
+                post_event(AppEvent::FormCheckDone(id, target, result));
+            }),
+            None => return,
+        };
+        match requested {
+            Ok(()) => {
+                if let Some(entry) = self.engines.get_mut(&id) {
+                    entry.form_check_pending = true;
+                }
+            }
+            // 검사할 수 없는 문서: 결과를 모르는 것으로 보고 그대로 진행한다.
+            Err(e) => self.on_form_check_done(id, target, Err(e)),
+        }
+    }
+
+    fn on_form_check_done(
+        &mut self,
+        id: TabId,
+        target: TabState,
+        result: Result<String, EngineError>,
+    ) {
+        if let Some(entry) = self.engines.get_mut(&id) {
+            entry.form_check_pending = false;
+        }
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return;
+        };
+        // 검사하는 사이 탭이 다시 쓰이기 시작했거나 이미 다른 상태가 되었으면 버린다.
+        if tab.state() != TabState::Idle {
+            return;
+        }
+        // 스크립트를 실행할 수 없는 문서(오류 페이지 등)는 입력이 없는 것으로 본다.
+        let dirty = match result {
+            Ok(json) => json.trim() == "true",
+            Err(e) => {
+                tracing::debug!("{id} 폼 입력 검사 실패: {e}");
+                false
+            }
+        };
+        if dirty && !tab.protection().form_input {
+            tracing::info!("{id} 입력 중인 폼 감지: 자동 언로드하지 않습니다");
+        }
+        tab.protection_mut().form_input = dirty;
+        self.apply_policy_state(id, target);
+    }
+
+    /// 엔진 생성 중이거나 페이지를 불러오는 중인 탭은 자동 정책 대상에서 뺀다.
+    fn is_busy(&self, id: TabId) -> bool {
+        self.engines.get(&id).is_none_or(|e| {
+            e.loading
+                || matches!(
+                    e.slot,
+                    EngineSlot::WaitingEnvironment | EngineSlot::Creating
+                )
+        })
     }
 
     /// 탭 상태에 맞게 WebView 의 표시 여부, 영역, 메모리 목표 수준을 맞춘다.
@@ -759,7 +1077,11 @@ impl App {
     fn rebuild_tab_strip(&self) {
         self.controls.tab_strip_clear();
         for (index, tab) in self.tabs.iter().enumerate() {
-            let label = ui::tab_label(tab.display_title(), tab.protection().media_playing);
+            let label = ui::tab_label(
+                tab.display_title(),
+                tab.protection().media_playing,
+                tab.state(),
+            );
             self.controls.tab_strip_insert(index, &label);
         }
         let index = self.tabs.active_id().and_then(|id| self.tabs.index_of(id));
@@ -768,7 +1090,11 @@ impl App {
 
     fn update_tab_item(&self, id: TabId) {
         if let (Some(index), Some(tab)) = (self.tabs.index_of(id), self.tabs.get(id)) {
-            let label = ui::tab_label(tab.display_title(), tab.protection().media_playing);
+            let label = ui::tab_label(
+                tab.display_title(),
+                tab.protection().media_playing,
+                tab.state(),
+            );
             self.controls.tab_strip_set(index, &label);
         }
     }
@@ -797,10 +1123,13 @@ impl App {
     }
 
     fn update_window_title(&self) {
-        let title = match self.tabs.active() {
+        let mut title = match self.tabs.active() {
             Some(tab) => format!("{} - {APP_NAME}", tab.display_title()),
             None => APP_NAME.to_owned(),
         };
+        if self.mcp.is_some() {
+            title.push_str(" [AI 제어 연결]");
+        }
         ui::set_text(self.hwnd, &title);
     }
 

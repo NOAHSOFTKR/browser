@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/noah-core", "crates/noah-webview2", "crates/noah-browser"]
+members = ["crates/noah-core", "crates/noah-mcp", "crates/noah-webview2", "crates/noah-browser"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ authors = ["NOAHSOFT"]
 
 [workspace.dependencies]
 noah-core = { path = "crates/noah-core" }
+noah-mcp = { path = "crates/noah-mcp" }
 noah-webview2 = { path = "crates/noah-webview2" }
 # webview2-com 0.39 은 windows 0.62 에 맞춰 생성되어 있으므로 버전을 함께 고정한다.
 webview2-com = "0.39.1"

@@ -1,11 +1,14 @@
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use noah_core::input::KeyChord;
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, DocumentTitleChangedEventHandler,
-    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, HistoryChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_8,
+        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_4,
+        ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
@@ -19,7 +22,7 @@ use webview2_com::{
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler,
+    StateChangedEventHandler, TrySuspendCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PWSTR};
 use windows::Win32::Foundation::RECT;
@@ -27,6 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ME
 
 use crate::error::{EngineError, Result};
 use crate::Bounds;
+use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 
 /// 엔진이 앱에 알리는 이벤트. 데이터가 필요한 경우 앱이 [`WebViewTab`] 에서 다시 조회한다.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +51,8 @@ pub enum EngineEvent {
     },
     ProcessFailed(ProcessFailure),
     AudioPlayingChanged(bool),
+    /// 이 탭에서 시작한 다운로드 중 진행 중인 것이 있는지가 바뀜.
+    DownloadsChanged(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +85,7 @@ enum Registration {
     NewWindowRequested(i64),
     ProcessFailed(i64),
     AudioPlaying(ICoreWebView2_8, i64),
+    DownloadStarting(ICoreWebView2_4, i64),
     AcceleratorKeyPressed(i64),
 }
 
@@ -248,6 +255,48 @@ impl WebViewTab {
         }?;
         self.registrations.push(Registration::ProcessFailed(token));
 
+        // ICoreWebView2_4: 다운로드 추적 → 진행 중인 다운로드가 있는 탭은 언로드하지 않는다.
+        // 미지원 Runtime 이면 등록하지 않는다.
+        if let Ok(webview4) = self.webview.cast::<ICoreWebView2_4>() {
+            let f = on_event.clone();
+            let active = Rc::new(Cell::new(0u32));
+            unsafe {
+                webview4.add_DownloadStarting(
+                    &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let operation = args.DownloadOperation()?;
+                        active.set(active.get() + 1);
+                        f(EngineEvent::DownloadsChanged(true));
+                        // 핸들러가 작업 객체를 붙잡아 두었다가 다운로드가 끝나면 놓는다.
+                        // 끝난 뒤 다시 집계하지 않게 하는 표시이기도 하다.
+                        let keep = RefCell::new(Some(operation.clone()));
+                        let active = active.clone();
+                        let f = f.clone();
+                        let mut token = 0i64;
+                        operation.add_StateChanged(
+                            &StateChangedEventHandler::create(Box::new(move |sender, _| {
+                                let Some(sender) = sender else { return Ok(()) };
+                                let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                                sender.State(&mut state)?;
+                                if state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
+                                    && keep.borrow_mut().take().is_some()
+                                {
+                                    active.set(active.get().saturating_sub(1));
+                                    f(EngineEvent::DownloadsChanged(active.get() > 0));
+                                }
+                                Ok(())
+                            })),
+                            &mut token,
+                        )?;
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            }?;
+            self.registrations
+                .push(Registration::DownloadStarting(webview4, token));
+        }
+
         // ICoreWebView2_8: 오디오 재생 감지 → 자동 절전 보호에 사용. 미지원 Runtime 이면 등록하지 않는다.
         if let Ok(webview8) = self.webview.cast::<ICoreWebView2_8>() {
             let f = on_event;
@@ -400,6 +449,43 @@ impl WebViewTab {
         Ok(())
     }
 
+    /// 페이지(최상위 문서)에서 스크립트를 실행하고 결과를 JSON 문자열로 돌려준다.
+    /// 결과는 웹페이지가 만든 값이므로 신뢰할 수 없는 입력으로 다뤄야 한다.
+    pub fn execute_script<F>(&self, script: &str, done: F) -> Result<()>
+    where
+        F: FnOnce(Result<String>) + 'static,
+    {
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |result, json| {
+            done(result.map(|()| json).map_err(EngineError::from));
+            Ok(())
+        }));
+        // SAFETY: HSTRING 은 호출 동안 유효하고, 핸들러는 유효한 COM 객체이다.
+        unsafe { self.webview.ExecuteScript(&HSTRING::from(script), &handler) }?;
+        Ok(())
+    }
+
+    /// DevTools Protocol 메서드를 호출하고 결과를 JSON 문자열로 돌려준다.
+    /// 프로세스 안에서만 쓰며 원격 디버깅 포트는 열지 않는다.
+    pub fn call_cdp<F>(&self, method: &str, params_json: &str, done: F) -> Result<()>
+    where
+        F: FnOnce(Result<String>) + 'static,
+    {
+        let handler =
+            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+                done(result.map(|()| json).map_err(EngineError::from));
+                Ok(())
+            }));
+        // SAFETY: HSTRING 은 호출 동안 유효하고, 핸들러는 유효한 COM 객체이다.
+        unsafe {
+            self.webview.CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params_json),
+                &handler,
+            )
+        }?;
+        Ok(())
+    }
+
     /// 메모리 사용 목표 수준 설정 (ICoreWebView2_19).
     /// 지원하지 않는 Runtime 이면 `Ok(false)`.
     pub fn set_low_memory_target(&self, low: bool) -> Result<bool> {
@@ -418,7 +504,6 @@ impl WebViewTab {
 
     /// 렌더러 일시 중지 시도 (ICoreWebView2_3). WebView 가 숨김 상태여야 한다.
     /// `done(Ok(true))` 면 중지됨, `Ok(false)` 면 Runtime 이 거부함 (미디어 재생 등).
-    /// Phase 2 에서 절전 정책과 연결한다. **미검증**.
     pub fn try_suspend<F>(&self, done: F) -> Result<()>
     where
         F: FnOnce(Result<bool>) + 'static,
@@ -436,7 +521,7 @@ impl WebViewTab {
         Ok(())
     }
 
-    /// 일시 중지 해제. **미검증** (Phase 2).
+    /// 일시 중지 해제.
     pub fn resume(&self) -> Result<()> {
         let webview3: ICoreWebView2_3 = self
             .webview
@@ -488,6 +573,7 @@ impl Drop for WebViewTab {
                     }
                     Registration::ProcessFailed(t) => self.webview.remove_ProcessFailed(t),
                     Registration::AudioPlaying(w, t) => w.remove_IsDocumentPlayingAudioChanged(t),
+                    Registration::DownloadStarting(w, t) => w.remove_DownloadStarting(t),
                     Registration::AcceleratorKeyPressed(t) => {
                         self.controller.remove_AcceleratorKeyPressed(t)
                     }

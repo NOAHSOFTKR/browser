@@ -191,6 +191,27 @@ impl TabManager {
         Ok(Closure { action, activated })
     }
 
+    /// 백그라운드 탭의 상태를 IDLE / SUSPENDED / UNLOADED 사이에서 전환한다 (절전, 재개, 언로드, 복원).
+    /// 활성 탭 단일성을 지키기 위해 ACTIVE/CLOSED 로의 전환과 활성 탭의 전환은 거부한다
+    /// (각각 [`TabManager::activate`], [`TabManager::close`] 를 쓴다).
+    pub fn set_background_state(
+        &mut self,
+        id: TabId,
+        to: TabState,
+        cause: TransitionCause,
+        now: Instant,
+    ) -> Result<EngineAction, TabsError> {
+        let is_active = self.active == Some(id);
+        let tab = self.get_mut(id).ok_or(TabsError::NotFound(id))?;
+        if is_active || matches!(to, TabState::Active | TabState::Closed) {
+            return Err(TabsError::Transition(TransitionError::Invalid {
+                from: tab.state(),
+                to,
+            }));
+        }
+        Ok(tab.transition(to, cause, now)?)
+    }
+
     /// 엔진 작업(예: `TrySuspend`)이 실패했을 때 탭 상태를 되돌린다.
     /// 활성 탭 단일성을 지키기 위해 ACTIVE 로 되돌리거나 활성 탭을 되돌리는 것은 거부한다.
     pub fn revert_state(&mut self, id: TabId, state: TabState) -> Result<(), TabsError> {
@@ -481,6 +502,52 @@ mod tests {
             m.close(ids[0], TransitionCause::Policy, now),
             Err(TabsError::Transition(TransitionError::NotAllowed { .. }))
         ));
+    }
+
+    #[test]
+    fn set_background_state_cycles_and_guards_active() {
+        const POLICY: TransitionCause = TransitionCause::Policy;
+        let now = Instant::now();
+        let (mut m, ids) = manager_with(2, now);
+        m.activate(ids[0], USER, now).unwrap();
+
+        assert_eq!(
+            m.set_background_state(ids[1], TabState::Suspended, POLICY, now),
+            Ok(EngineAction::Suspend)
+        );
+        assert_eq!(
+            m.set_background_state(ids[1], TabState::Unloaded, POLICY, now),
+            Ok(EngineAction::Release)
+        );
+        assert_eq!(
+            m.set_background_state(ids[1], TabState::Idle, USER, now),
+            Ok(EngineAction::Recreate)
+        );
+        // 활성 탭과 ACTIVE/CLOSED 대상은 거부
+        assert!(m
+            .set_background_state(ids[0], TabState::Idle, USER, now)
+            .is_err());
+        assert!(m
+            .set_background_state(ids[1], TabState::Active, USER, now)
+            .is_err());
+        assert!(m
+            .set_background_state(ids[1], TabState::Closed, USER, now)
+            .is_err());
+        assert_eq!(m.active_id(), Some(ids[0]));
+        // 보호된 탭은 정책으로 절전할 수 없다
+        m.get_mut(ids[1]).unwrap().protection_mut().media_playing = true;
+        assert!(matches!(
+            m.set_background_state(ids[1], TabState::Suspended, POLICY, now),
+            Err(TabsError::Transition(TransitionError::Protected { .. }))
+        ));
+        // 언로드된 탭을 활성화하면 엔진을 다시 만든다
+        m.get_mut(ids[1]).unwrap().protection_mut().media_playing = false;
+        m.set_background_state(ids[1], TabState::Unloaded, POLICY, now)
+            .unwrap();
+        assert_eq!(
+            m.activate(ids[1], USER, now).unwrap().action,
+            EngineAction::RecreateAndShow
+        );
     }
 
     #[test]
