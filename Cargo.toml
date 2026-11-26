@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/noah-core", "crates/noah-mcp", "crates/noah-webview2", "crates/noah-browser"]
+members = [
+    "crates/noah-core",
+    "crates/noah-mcp",
+    "crates/noah-webview2",
+    "crates/noah-browser",
+    "crates/noah-setup",
+]
 
 [workspace.package]
 version = "0.1.0"

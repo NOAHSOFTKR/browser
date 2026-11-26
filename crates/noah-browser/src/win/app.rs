@@ -27,8 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOVE, WM_NOTIFY, WM_SETFOCUS, WM_SIZE, WM_TIMER,
 };
 
+use super::theme;
 use super::ui::{self, Controls, Fonts};
-use super::{post_event, AppEvent, APP_NAME, WM_APP_MCP, WM_APP_RELAYOUT};
+use super::{post_event, AppEvent, APP_NAME, WM_APP_MCP, WM_APP_RELAYOUT, WM_APP_THEME};
 use crate::commands::{command_for_chord, Command};
 
 const MEMORY_TIMER_ID: usize = 1;
@@ -165,6 +166,10 @@ pub struct App {
     /// 창이 비활성화될 때 주소창에 포커스가 있었는가 (재활성화 시 복원).
     address_focused_on_deactivate: bool,
     policy: PowerPolicy,
+    /// 테마 선택 (`NOAH_THEME`, 기본은 Windows 설정을 따름).
+    theme: theme::Preference,
+    /// 지금 어두운 테마로 그리는 중인가.
+    dark: bool,
     /// MCP 가 켜져 있을 때만 `Some` (`--mcp`).
     mcp: Option<mcp::McpState>,
 }
@@ -180,6 +185,11 @@ impl App {
         let fonts = Fonts::new(dpi);
         let controls = Controls::create(hwnd, instance, &fonts.glyphs)?;
         controls.apply_fonts(&fonts);
+        theme::install(&controls);
+        let theme = theme::Preference::from_env();
+        // 창을 보이기 전에 적용해야 밝은 제목 표시줄이 잠깐 비치지 않는다.
+        let dark = theme::resolve(theme);
+        theme::apply(hwnd, &controls, dark);
         let mut app = Self {
             hwnd,
             controls,
@@ -195,9 +205,16 @@ impl App {
             pending_dialog: None,
             address_focused_on_deactivate: false,
             policy: PowerPolicy::from_env(),
+            theme,
+            dark,
             mcp: None,
         };
         tracing::info!("자동 절전/언로드 정책: {:?}", app.policy);
+        tracing::info!(
+            "테마: {:?} → {}",
+            app.theme,
+            if dark { "어둡게" } else { "밝게" }
+        );
         app.relayout();
         Ok(app)
     }
@@ -375,6 +392,10 @@ impl App {
                 self.drain_mcp();
                 Some(LRESULT(0))
             }
+            WM_APP_THEME => {
+                self.refresh_theme();
+                Some(LRESULT(0))
+            }
             WM_TIMER if wparam.0 == MEMORY_TIMER_ID => {
                 self.run_power_policy();
                 // 깨우는 메시지를 놓친 경우의 보완과 시간 초과 정리.
@@ -385,6 +406,16 @@ impl App {
                 Some(LRESULT(0))
             }
             _ => None,
+        }
+    }
+
+    /// Windows 테마 설정이 바뀌었을 때 다시 확인하고, 달라졌으면 적용한다.
+    fn refresh_theme(&mut self) {
+        let dark = theme::resolve(self.theme);
+        if dark != self.dark {
+            self.dark = dark;
+            theme::apply(self.hwnd, &self.controls, dark);
+            tracing::info!("테마 변경: {}", if dark { "어둡게" } else { "밝게" });
         }
     }
 
@@ -484,6 +515,12 @@ impl App {
         }
         match result {
             Ok(webview) => {
+                if self.theme != theme::Preference::System {
+                    // 테마를 직접 골랐으면 페이지의 prefers-color-scheme 도 맞춘다 (프로필 단위 설정).
+                    if let Err(e) = webview.set_color_scheme(self.theme.color_scheme()) {
+                        tracing::debug!("{id} 색 구성 설정 실패: {e}");
+                    }
+                }
                 entry.slot = EngineSlot::Ready(webview);
                 self.sync_engine(id);
                 let url = self

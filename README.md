@@ -8,7 +8,7 @@ Rust 로 작성한 저메모리 Windows 브라우저입니다. 사람이 직접 
 - UI: Win32 네이티브 컨트롤 (UI 를 그리기 위한 별도 WebView 없음)
 - 대상: Windows 10/11, Windows Server (WebView2 Runtime 필요)
 
-> 현재 상태: **Phase 3 진행 중 (MCP 로 탭 제어 가능)**, Phase 2 일부 항목 남음. 메모리 절감 수치는 아직 측정하지 않았습니다.
+> 현재 상태: **Phase 4 진행 중** (어두운 테마, 설치 프로그램 완료). Phase 2·3 일부 항목 남음. 메모리 절감 수치는 아직 측정하지 않았습니다.
 > 검증 범위는 [docs/ROADMAP.md](docs/ROADMAP.md#phase-1-검증-현황)에 정리되어 있습니다.
 
 ## 구성
@@ -18,7 +18,10 @@ crates/
   noah-mcp/       MCP 서버 (stdio JSON-RPC, 도구 정의). 플랫폼 독립
   noah-core/      엔진/GUI 독립 로직: 탭 상태 머신, 탭 관리, 주소 해석, 메모리 집계, 프로필 경로
   noah-webview2/  WebView2 어댑터 (Windows 전용): 환경 공유, 탭 컨트롤러, 이벤트, 프로세스 메모리
-  noah-browser/   실행 파일: Win32 창/컨트롤, 메시지 루프, 단축키, 로깅
+  noah-browser/   실행 파일: Win32 창/컨트롤, 메시지 루프, 단축키, 테마, 로깅
+  noah-setup/     설치 프로그램 (noah-browser-setup.exe): 사용자 단위 설치/제거, WebView2 Runtime 설치 연결
+scripts/
+  build-installer.ps1  브라우저 → 설치 프로그램 순서로 빌드
 docs/
   ARCHITECTURE.md 기술 선택 근거, 계층 구조, 상태 머신, 메모리 측정, 보안 결정
   ROADMAP.md      검증 현황, 알려진 문제, Phase 2~4 작업 목록, 성능 평가 계획
@@ -44,6 +47,32 @@ cargo build --release -p noah-browser
   빌드 출력의 `target/<target>/release/build/webview2-com-sys-*/out/x64/WebView2Loader.dll` 을
   실행 파일 옆에 복사하세요. GNU 빌드는 Common Controls v6 매니페스트를 넣지 않아 컨트롤이 클래식 스타일로 보입니다.
 - 디버그 빌드는 콘솔 창이 함께 열립니다. 릴리스 빌드는 GUI 전용입니다.
+- WebView2 Runtime 이 없으면 시작할 때 Microsoft 설치 페이지를 열지 묻습니다.
+
+### 설치 프로그램
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-installer.ps1
+# → target\release\noah-browser-setup.exe (브라우저가 들어 있는 파일 하나, 약 1MB)
+```
+
+`noah-browser-setup.exe` 는 관리자 권한 없이 **현재 사용자에게만** 설치합니다.
+
+| 항목 | 내용 |
+|---|---|
+| 설치 위치 | `%LOCALAPPDATA%\Programs\NOAHSOFT Browser` (`noah-browser.exe`, `uninstall.exe`) |
+| 바로 가기 | 시작 메뉴 `NOAHSOFT Browser` |
+| 제거 | 설정 > 앱 > 설치된 앱(앱 및 기능)에서 제거, 또는 `uninstall.exe --uninstall` |
+| WebView2 Runtime | 없으면 Microsoft 의 Evergreen 부트스트래퍼를 내려받아 **서명을 확인한 뒤** 실행 (설치 전에 물어봄) |
+| 사용자 데이터 | 설치/제거가 건드리지 않음 (`%LOCALAPPDATA%\NOAHSOFT\Browser` 유지) |
+
+옵션: `--quiet`(대화상자 없음, 종료 코드 0 = 성공), `--dir <절대 경로>`, `--no-launch`, `--skip-webview2`,
+`--uninstall`. 브라우저가 실행 중이면 덮어쓸 수 없으므로 닫으라고 안내합니다.
+제거 프로그램은 실행 중인 자기 자신을 지울 수 없어 임시 폴더의 사본으로 넘겨 지우며, 그 사본은 다음 설치/제거 때 정리됩니다.
+`--dir` 로 고른 폴더에서는 설치한 두 파일만 지우고, 폴더는 비어 있을 때만 지웁니다.
+
+설치 프로그램은 MSVC 빌드에서만 `asInvoker` 매니페스트가 들어갑니다. 매니페스트가 없는 GNU 빌드는 파일 이름 때문에
+Windows 가 관리자 권한을 요구하므로 배포용으로는 MSVC 빌드를 쓰세요. 코드 서명은 아직 하지 않았습니다 (SmartScreen 경고가 뜰 수 있음).
 
 ### Linux 에서 확인 (개발용)
 
@@ -80,6 +109,11 @@ cargo build --release -p noah-browser --target x86_64-pc-windows-gnu
   `c:` 만 입력하면 ChatGPT 첫 화면을 엽니다. `C:\Windows` 처럼 드라이브 경로로 보이는 입력은 보내지 않고 차단합니다.
 - 그 외 입력은 Google 에서 검색합니다.
 - 보안상 `javascript:`, `file:`, `data:` 등 그 밖의 스킴은 주소창에서 차단합니다.
+
+창 테마는 Windows 설정(설정 > 개인 설정 > 색 > 앱 모드)을 따릅니다. 어둡게로 바꾸면 제목 표시줄, 탭, 툴바, 주소창,
+상태 표시줄이 어두운 색으로 바뀌며, 실행 중에 설정을 바꿔도 바로 반영됩니다. 고대비 모드에서는 시스템 색을 그대로 씁니다.
+환경 변수 `NOAH_THEME=dark|light` 로 고정할 수 있고, 이때는 웹페이지의 `prefers-color-scheme` 도 같이 맞춥니다
+(기본값 `system`). 페이지 자체의 색은 사이트가 정하므로, 빈 탭(`about:blank`)은 어두운 테마에서도 흰색입니다.
 
 상태 표시줄 오른쪽에 앱 프로세스와 WebView2 프로세스(브라우저/렌더러/GPU/유틸리티)의
 **Private Bytes 합계**를 5초마다 표시합니다. 측정 방식은 [ARCHITECTURE.md](docs/ARCHITECTURE.md#메모리-측정)를 참고하세요.
