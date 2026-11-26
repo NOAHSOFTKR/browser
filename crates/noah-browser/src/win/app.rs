@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use noah_core::address::{self, DEFAULT_SEARCH_TEMPLATE};
 use noah_core::memory::MemoryReport;
+use noah_core::session::Session;
 use noah_core::tabs::InsertPosition;
 use noah_core::{EngineAction, TabId, TabManager, TabState, TransitionCause};
 use noah_webview2::{
@@ -170,12 +171,20 @@ pub struct App {
     theme: theme::Preference,
     /// 지금 어두운 테마로 그리는 중인가.
     dark: bool,
+    /// 세션 파일. `None` 이면 세션 복구를 쓰지 않는다 (`NOAH_RESTORE_SESSION=0` 또는 경로 오류).
+    session_file: Option<PathBuf>,
+    /// 마지막으로 저장한 세션 내용. 바뀌었을 때만 다시 쓴다.
+    saved_session: Option<String>,
     /// MCP 가 켜져 있을 때만 `Some` (`--mcp`).
     mcp: Option<mcp::McpState>,
 }
 
 impl App {
-    pub fn new(hwnd: HWND, user_data_folder: PathBuf) -> WinResult<Self> {
+    pub fn new(
+        hwnd: HWND,
+        user_data_folder: PathBuf,
+        session_file: Option<PathBuf>,
+    ) -> WinResult<Self> {
         // SAFETY: 유효한 창 핸들에 대한 DPI 조회와 모듈 핸들 조회.
         let (dpi, instance) = unsafe {
             let dpi = GetDpiForWindow(hwnd);
@@ -207,6 +216,8 @@ impl App {
             policy: PowerPolicy::from_env(),
             theme,
             dark,
+            session_file,
+            saved_session: None,
             mcp: None,
         };
         tracing::info!("자동 절전/언로드 정책: {:?}", app.policy);
@@ -238,8 +249,9 @@ impl App {
         self.pending_dialog.take()
     }
 
-    /// WebView2 환경 생성을 시작하고 첫 탭을 연다.
-    pub fn start(&mut self, start_url: &str) {
+    /// WebView2 환경 생성을 시작하고, 지난 세션의 탭을 되살린 뒤 첫 탭을 연다.
+    /// `start_url` 이 있으면 (명령줄 URL) 되살린 탭 뒤에 새 탭으로 열어 활성화한다.
+    pub fn start(&mut self, start_url: Option<String>) {
         let config = EnvironmentConfig {
             user_data_folder: self.user_data_folder.clone(),
             additional_browser_arguments: None,
@@ -249,10 +261,77 @@ impl App {
         }) {
             self.fail_environment(e);
         }
-        self.open_tab(start_url.to_owned(), InsertPosition::End, true);
+        let restored_active = self.restore_session();
+        match (start_url, restored_active) {
+            (Some(url), _) => {
+                self.open_tab(url, InsertPosition::End, true);
+            }
+            (None, Some(id)) => {
+                self.activate(id);
+                self.rebuild_tab_strip();
+            }
+            (None, None) => {
+                self.open_tab("about:blank".to_owned(), InsertPosition::End, true);
+            }
+        }
         // SAFETY: 유효한 창 핸들. 타이머는 Drop 에서 해제한다.
         unsafe { SetTimer(Some(self.hwnd), MEMORY_TIMER_ID, MEMORY_INTERVAL_MS, None) };
         self.update_memory();
+    }
+
+    // ── 세션 복구 ──────────────────────────────────────────────────────
+
+    /// 지난 세션의 탭을 엔진 없이(언로드 상태) 추가한다. 선택될 때 저장된 URL 을 불러오므로
+    /// 탭이 많아도 시작이 빠르고 메모리를 쓰지 않는다. 되살린 활성 탭을 돌려준다.
+    fn restore_session(&mut self) -> Option<TabId> {
+        let path = self.session_file.as_ref()?;
+        let session = match Session::load(path) {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!("세션 파일을 읽을 수 없습니다 ({}): {e}", path.display());
+                return None;
+            }
+        };
+        let now = Instant::now();
+        let mut active = None;
+        for (index, tab) in session.tabs.iter().enumerate() {
+            let id = self.tabs.restore(tab.url.clone(), tab.title.clone(), now);
+            self.engines
+                .insert(id, EngineEntry::new(EngineSlot::Unloaded));
+            if session.active == Some(index) {
+                active = Some(id);
+            }
+        }
+        if !session.is_empty() {
+            tracing::info!(
+                "세션 복원: 탭 {}개 (활성 탭 위치 {:?})",
+                session.tabs.len(),
+                session.active
+            );
+        }
+        active
+    }
+
+    /// 열린 탭 목록을 세션 파일에 쓴다. 내용이 그대로면 쓰지 않는다.
+    /// 주기적으로(메모리 타이머) 그리고 종료할 때 호출한다.
+    fn save_session(&mut self) {
+        let Some(path) = &self.session_file else {
+            return;
+        };
+        let active_index = self.tabs.active_id().and_then(|id| self.tabs.index_of(id));
+        let session =
+            Session::capture(self.tabs.iter().map(|t| (t.url(), t.title())), active_index);
+        let text = session.to_text();
+        if self.saved_session.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        match session.save(path) {
+            Ok(()) => tracing::debug!("세션 저장: 탭 {}개", session.tabs.len()),
+            // 같은 내용으로 계속 실패하며 로그가 쌓이지 않게, 실패해도 저장한 것으로 기록한다.
+            Err(e) => tracing::warn!("세션 저장 실패 ({}): {e}", path.display()),
+        }
+        self.saved_session = Some(text);
     }
 
     fn fail_environment(&mut self, e: EngineError) {
@@ -398,6 +477,7 @@ impl App {
             }
             WM_TIMER if wparam.0 == MEMORY_TIMER_ID => {
                 self.run_power_policy();
+                self.save_session();
                 // 깨우는 메시지를 놓친 경우의 보완과 시간 초과 정리.
                 self.drain_mcp();
                 if !self.minimized {
@@ -1244,6 +1324,8 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        // 창을 닫을 때의 탭 목록을 남긴다 (마지막 탭을 닫아 종료했으면 빈 세션).
+        self.save_session();
         // SAFETY: start() 에서 설정한 타이머. 창이 이미 파괴 중이어도 호출은 안전하다.
         unsafe {
             let _ = KillTimer(Some(self.hwnd), MEMORY_TIMER_ID);

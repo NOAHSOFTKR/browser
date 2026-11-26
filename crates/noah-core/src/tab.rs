@@ -258,6 +258,21 @@ impl Tab {
         }
     }
 
+    /// 이전 세션에서 되살린 탭. 엔진 없이(UNLOADED) 시작하므로 메모리를 쓰지 않고,
+    /// 선택되면 저장된 URL 을 새로 불러온다 (언로드된 탭의 복원과 같은 경로).
+    pub fn restored(
+        id: TabId,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            state: TabState::Unloaded,
+            title: title.into(),
+            ..Self::new(id, url, now)
+        }
+    }
+
     pub fn id(&self) -> TabId {
         self.id
     }

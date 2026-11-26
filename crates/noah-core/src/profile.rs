@@ -84,6 +84,11 @@ pub fn webview2_user_data_dir(local_app_data: &Path, name: &str) -> Result<PathB
     Ok(profile_dir(local_app_data, name)?.join("WebView2"))
 }
 
+/// 마지막 세션(열린 탭 목록) 파일: `<profile>\session.txt`.
+pub fn session_file(local_app_data: &Path, name: &str) -> Result<PathBuf, ProfileError> {
+    Ok(profile_dir(local_app_data, name)?.join("session.txt"))
+}
+
 /// 로그 디렉터리: `<base>\NOAHSOFT\Browser\logs`.
 pub fn log_dir(local_app_data: &Path) -> Result<PathBuf, ProfileError> {
     Ok(app_data_dir(local_app_data)?.join("logs"))

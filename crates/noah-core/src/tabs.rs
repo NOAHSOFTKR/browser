@@ -131,6 +131,19 @@ impl TabManager {
         id
     }
 
+    /// 이전 세션의 탭을 맨 뒤에 UNLOADED 상태로 추가한다 ([`Tab::restored`]).
+    pub fn restore(
+        &mut self,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        now: Instant,
+    ) -> TabId {
+        self.next_id += 1;
+        let id = TabId(self.next_id);
+        self.tabs.push(Tab::restored(id, url, title, now));
+        id
+    }
+
     /// 탭을 활성화한다. 기존 활성 탭은 IDLE 로 내린다.
     pub fn activate(
         &mut self,
@@ -281,6 +294,23 @@ mod tests {
             .map(|i| m.open(format!("https://example.com/{i}"), InsertPosition::End, now))
             .collect();
         (m, ids)
+    }
+
+    #[test]
+    fn restored_tabs_start_unloaded_and_recreate_on_activate() {
+        let now = Instant::now();
+        let (mut m, ids) = manager_with(1, now);
+        let r = m.restore("https://restored.example/", "Restored", now);
+        assert!(!ids.contains(&r));
+        assert_eq!(m.index_of(r), Some(1), "맨 뒤에 추가");
+        let tab = m.get(r).unwrap();
+        assert_eq!(tab.state(), TabState::Unloaded);
+        assert_eq!(tab.url(), "https://restored.example/");
+        assert_eq!(tab.display_title(), "Restored");
+
+        let a = m.activate(r, USER, now).unwrap();
+        assert_eq!(a.action, EngineAction::RecreateAndShow);
+        assert_eq!(m.get(r).unwrap().state(), TabState::Active);
     }
 
     #[test]

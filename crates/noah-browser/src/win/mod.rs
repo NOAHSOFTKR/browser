@@ -241,19 +241,26 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), StartupError> {
         )
     })?;
     tracing::info!("User Data Folder: {}", user_data_folder.display());
+    // 세션 복구: 기본으로 켜져 있고 NOAH_RESTORE_SESSION=0 이면 저장도 복원도 하지 않는다.
+    let session_file = if session_restore_enabled() {
+        profile::session_file(&base, profile::DEFAULT_PROFILE).ok()
+    } else {
+        tracing::info!("세션 복구 꺼짐 (NOAH_RESTORE_SESSION=0)");
+        None
+    };
 
     let hwnd = create_main_window().map_err(|e| format!("창을 만들 수 없습니다: {e}"))?;
     MAIN_HWND.set(hwnd);
 
-    let app = app::App::new(hwnd, user_data_folder).map_err(|e| format!("UI 초기화 실패: {e}"))?;
+    let app = app::App::new(hwnd, user_data_folder, session_file)
+        .map_err(|e| format!("UI 초기화 실패: {e}"))?;
     ADDRESS_HWND.set(app.address_hwnd());
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     // 옵션이 아닌 첫 인자를 시작 URL 로 사용한다 (주소창 입력과 같은 검증을 거친다).
     let args = Args::parse(std::env::args().skip(1));
-    let start_url = args
-        .start
-        .and_then(
+    let start_url =
+        args.start.and_then(
             |arg| match address::resolve(&arg, address::DEFAULT_SEARCH_TEMPLATE) {
                 Ok(url) => Some(url),
                 Err(e) => {
@@ -261,10 +268,9 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), StartupError> {
                     None
                 }
             },
-        )
-        .unwrap_or_else(|| "about:blank".to_owned());
+        );
 
-    with_app(|app| app.start(&start_url));
+    with_app(|app| app.start(start_url));
     if args.mcp {
         let config = noah_mcp::Config {
             allow_evaluate: args.mcp_allow_evaluate,
@@ -285,6 +291,11 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), StartupError> {
     flush_dialog();
 
     Ok(message_loop()?)
+}
+
+/// 세션 복구 사용 여부. 환경 변수 `NOAH_RESTORE_SESSION=0` 이면 끈다 (테스트, 키오스크 등).
+fn session_restore_enabled() -> bool {
+    std::env::var("NOAH_RESTORE_SESSION").map_or(true, |v| v.trim() != "0")
 }
 
 /// 명령줄 인자.
