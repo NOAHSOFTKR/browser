@@ -62,8 +62,11 @@ pub const WM_APP_THEME: u32 = WM_APP + 4;
 /// UI 스레드로 전달되는 비동기 이벤트.
 pub enum AppEvent {
     EnvironmentReady(Result<Environment, EngineError>),
-    EngineReady(TabId, Result<WebViewTab, EngineError>),
-    Engine(TabId, EngineEvent),
+    /// WebView 생성 완료. 두 번째 값은 요청할 때의 엔진 세대 (`App::engine_generation`).
+    EngineReady(TabId, u64, Result<WebViewTab, EngineError>),
+    /// 엔진 이벤트. 두 번째 값은 그 WebView 를 만든 엔진 세대로, 브라우저 프로세스가 죽은 뒤
+    /// 이전 세대의 WebView 가 늦게 보낸 이벤트를 걸러 내는 데 쓴다.
+    Engine(TabId, u64, EngineEvent),
     /// `TrySuspend` 완료. `Ok(false)` 는 Runtime 이 절전을 거부했음을 뜻한다.
     SuspendDone(TabId, Result<bool, EngineError>),
     /// 폼 입력 검사 완료. 두 번째 값은 검사 후 전환하려던 상태, 결과는 스크립트의 JSON 값.

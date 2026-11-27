@@ -240,6 +240,15 @@ impl TabManager {
         Ok(())
     }
 
+    /// 엔진 프로세스가 끝나 모든 탭의 엔진 인스턴스를 잃었을 때 (WebView2 브라우저 프로세스 종료 등).
+    /// 백그라운드 탭은 UNLOADED 로 바꾸고 ([`Tab::engine_lost`]), 엔진을 다시 만들어야 하는 활성 탭을 돌려준다.
+    pub fn engines_lost(&mut self) -> Option<TabId> {
+        for tab in &mut self.tabs {
+            tab.engine_lost();
+        }
+        self.active
+    }
+
     /// 탭을 `to_index` 위치로 옮긴다. 범위를 넘으면 끝으로 옮긴다.
     pub fn move_tab(&mut self, id: TabId, to_index: usize) -> Result<(), TabsError> {
         let from = self.index_of(id).ok_or(TabsError::NotFound(id))?;
@@ -311,6 +320,45 @@ mod tests {
         let a = m.activate(r, USER, now).unwrap();
         assert_eq!(a.action, EngineAction::RecreateAndShow);
         assert_eq!(m.get(r).unwrap().state(), TabState::Active);
+    }
+
+    #[test]
+    fn engines_lost_unloads_background_tabs_even_if_protected() {
+        let now = Instant::now();
+        let (mut m, ids) = manager_with(4, now);
+        m.activate(ids[0], USER, now).unwrap();
+        m.set_background_state(ids[1], TabState::Suspended, USER, now)
+            .unwrap();
+        m.set_background_state(ids[3], TabState::Unloaded, USER, now)
+            .unwrap();
+        // 평소라면 언로드를 막는 보호 조건
+        let p = m.get_mut(ids[2]).unwrap().protection_mut();
+        p.form_input = true;
+        p.downloading = true;
+        p.ai_task = true;
+        let p = m.get_mut(ids[0]).unwrap().protection_mut();
+        p.media_playing = true;
+
+        assert_eq!(m.engines_lost(), Some(ids[0]));
+        assert_eq!(m.get(ids[0]).unwrap().state(), TabState::Active);
+        for &id in &ids[1..] {
+            assert_eq!(m.get(id).unwrap().state(), TabState::Unloaded, "{id}");
+        }
+        let p = m.get(ids[2]).unwrap().protection();
+        assert!(
+            !p.form_input && !p.downloading,
+            "엔진에서 얻은 보호 조건은 지운다"
+        );
+        assert!(p.ai_task, "AI 작업 표시는 유지");
+        assert!(!m.get(ids[0]).unwrap().protection().media_playing);
+
+        // 활성 탭은 다시 만들 수 있고, 백그라운드 탭은 선택할 때 다시 불러온다
+        let a = m.activate(ids[1], USER, now).unwrap();
+        assert_eq!(a.action, EngineAction::RecreateAndShow);
+
+        // 활성 탭이 없으면 None
+        let mut empty = TabManager::new();
+        assert_eq!(empty.engines_lost(), None);
     }
 
     #[test]
