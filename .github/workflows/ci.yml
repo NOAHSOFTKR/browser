@@ -71,6 +71,19 @@ jobs:
     runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
+      # Rust 는 Linux 에서 링크할 때 시스템 C 컴파일러(cc)를 쓴다. self-hosted 러너(Ubuntu)에 없으면 한 번 설치한다.
+      - name: C linker
+        run: |
+          if command -v cc >/dev/null 2>&1; then
+            cc --version | head -n 1
+          elif command -v apt-get >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential
+            cc --version | head -n 1
+          else
+            echo "::error::러너에 C 링커(cc)가 없고 비밀번호 없는 sudo 를 쓸 수 없습니다. 러너에서 'sudo apt-get install -y build-essential' 을 한 번 실행해 주세요."
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
