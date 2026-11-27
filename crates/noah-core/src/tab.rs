@@ -258,6 +258,21 @@ impl Tab {
         }
     }
 
+    /// 이전 세션에서 되살린 탭. 엔진 없이(UNLOADED) 시작하므로 메모리를 쓰지 않고,
+    /// 선택되면 저장된 URL 을 새로 불러온다 (언로드된 탭의 복원과 같은 경로).
+    pub fn restored(
+        id: TabId,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            state: TabState::Unloaded,
+            title: title.into(),
+            ..Self::new(id, url, now)
+        }
+    }
+
     pub fn id(&self) -> TabId {
         self.id
     }
@@ -389,6 +404,19 @@ impl Tab {
         }
         self.state = to;
         Ok(action)
+    }
+
+    /// 엔진 프로세스가 끝나 이 탭의 엔진 인스턴스가 사라졌다.
+    /// 페이지 상태는 이미 잃었으므로 보호 조건과 상관없이 백그라운드 탭(IDLE/SUSPENDED)은 UNLOADED 가 되고
+    /// (선택될 때 저장된 URL 을 다시 불러옴), 엔진에서 얻은 보호 조건(폼 입력, 다운로드, 미디어 재생)은 지운다.
+    /// 활성 탭은 ACTIVE 를 유지한다 (앱이 엔진을 다시 만든다). AI 작업과 예외 지정은 엔진과 무관하므로 유지한다.
+    pub(crate) fn engine_lost(&mut self) {
+        if matches!(self.state, TabState::Idle | TabState::Suspended) {
+            self.state = TabState::Unloaded;
+        }
+        self.protection.form_input = false;
+        self.protection.downloading = false;
+        self.protection.media_playing = false;
     }
 
     /// 엔진 측 작업(예: `TrySuspend`)이 실패했을 때 이전 상태로 되돌린다.

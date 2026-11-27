@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use noah_core::address::{self, DEFAULT_SEARCH_TEMPLATE};
 use noah_core::memory::MemoryReport;
+use noah_core::session::Session;
 use noah_core::tabs::InsertPosition;
 use noah_core::{EngineAction, TabId, TabManager, TabState, TransitionCause};
 use noah_webview2::{
@@ -27,12 +28,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOVE, WM_NOTIFY, WM_SETFOCUS, WM_SIZE, WM_TIMER,
 };
 
+use super::theme;
 use super::ui::{self, Controls, Fonts};
-use super::{post_event, AppEvent, APP_NAME, WM_APP_MCP, WM_APP_RELAYOUT};
+use super::{post_event, AppEvent, APP_NAME, WM_APP_MCP, WM_APP_RELAYOUT, WM_APP_THEME};
 use crate::commands::{command_for_chord, Command};
 
 const MEMORY_TIMER_ID: usize = 1;
 const MEMORY_INTERVAL_MS: u32 = 5_000;
+/// 브라우저 프로세스가 죽은 뒤 환경 재생성을 다시 시도하기까지의 간격 (한 번만 울리는 타이머).
+const RECOVERY_TIMER_ID: usize = 2;
+const RECOVERY_RETRY_MS: u32 = 1_000;
+/// 환경 재생성 실패 시 다시 시도할 횟수.
+const RECOVERY_MAX_RETRIES: u32 = 3;
+/// 이 시간 안에 브라우저 프로세스가 이만큼 죽으면 자동 복구를 멈춘다 (계속 죽는 경우의 무한 반복 방지).
+const RESTART_WINDOW: Duration = Duration::from_secs(120);
+const RESTART_LIMIT: usize = 3;
 
 /// 사용자가 바꾼 폼 입력이 있는지 검사하는 스크립트. `true`/`false` 를 돌려준다.
 /// 페이지에 리스너를 심지 않고, 현재 값과 HTML 에 적힌 기본값을 비교하기만 한다.
@@ -165,12 +175,32 @@ pub struct App {
     /// 창이 비활성화될 때 주소창에 포커스가 있었는가 (재활성화 시 복원).
     address_focused_on_deactivate: bool,
     policy: PowerPolicy,
+    /// 테마 선택 (`NOAH_THEME`, 기본은 Windows 설정을 따름).
+    theme: theme::Preference,
+    /// 지금 어두운 테마로 그리는 중인가.
+    dark: bool,
+    /// 세션 파일. `None` 이면 세션 복구를 쓰지 않는다 (`NOAH_RESTORE_SESSION=0` 또는 경로 오류).
+    session_file: Option<PathBuf>,
+    /// 마지막으로 저장한 세션 내용. 바뀌었을 때만 다시 쓴다.
+    saved_session: Option<String>,
+    /// 엔진 세대. 브라우저 프로세스가 죽어 환경을 다시 만들 때마다 1 씩 늘린다.
+    engine_generation: u64,
+    /// 브라우저 프로세스 종료 후 환경을 다시 만드는 중인가, 그리고 몇 번째 재시도인가.
+    recovery: Option<u32>,
+    /// 최근 브라우저 프로세스 재시작 시각 (`RESTART_WINDOW` 안의 것만 유지).
+    engine_restarts: Vec<Instant>,
+    /// 활성 탭의 다음 로드가 끝나면 상태 표시줄에 보여 줄 안내.
+    pending_notice: Option<String>,
     /// MCP 가 켜져 있을 때만 `Some` (`--mcp`).
     mcp: Option<mcp::McpState>,
 }
 
 impl App {
-    pub fn new(hwnd: HWND, user_data_folder: PathBuf) -> WinResult<Self> {
+    pub fn new(
+        hwnd: HWND,
+        user_data_folder: PathBuf,
+        session_file: Option<PathBuf>,
+    ) -> WinResult<Self> {
         // SAFETY: 유효한 창 핸들에 대한 DPI 조회와 모듈 핸들 조회.
         let (dpi, instance) = unsafe {
             let dpi = GetDpiForWindow(hwnd);
@@ -180,6 +210,11 @@ impl App {
         let fonts = Fonts::new(dpi);
         let controls = Controls::create(hwnd, instance, &fonts.glyphs)?;
         controls.apply_fonts(&fonts);
+        theme::install(&controls);
+        let theme = theme::Preference::from_env();
+        // 창을 보이기 전에 적용해야 밝은 제목 표시줄이 잠깐 비치지 않는다.
+        let dark = theme::resolve(theme);
+        theme::apply(hwnd, &controls, dark);
         let mut app = Self {
             hwnd,
             controls,
@@ -195,9 +230,22 @@ impl App {
             pending_dialog: None,
             address_focused_on_deactivate: false,
             policy: PowerPolicy::from_env(),
+            theme,
+            dark,
+            session_file,
+            saved_session: None,
+            engine_generation: 0,
+            recovery: None,
+            engine_restarts: Vec::new(),
+            pending_notice: None,
             mcp: None,
         };
         tracing::info!("자동 절전/언로드 정책: {:?}", app.policy);
+        tracing::info!(
+            "테마: {:?} → {}",
+            app.theme,
+            if dark { "어둡게" } else { "밝게" }
+        );
         app.relayout();
         Ok(app)
     }
@@ -221,8 +269,86 @@ impl App {
         self.pending_dialog.take()
     }
 
-    /// WebView2 환경 생성을 시작하고 첫 탭을 연다.
-    pub fn start(&mut self, start_url: &str) {
+    /// WebView2 환경 생성을 시작하고, 지난 세션의 탭을 되살린 뒤 첫 탭을 연다.
+    /// `start_url` 이 있으면 (명령줄 URL) 되살린 탭 뒤에 새 탭으로 열어 활성화한다.
+    pub fn start(&mut self, start_url: Option<String>) {
+        self.create_environment();
+        let restored_active = self.restore_session();
+        match (start_url, restored_active) {
+            (Some(url), _) => {
+                self.open_tab(url, InsertPosition::End, true);
+            }
+            (None, Some(id)) => {
+                self.activate(id);
+                self.rebuild_tab_strip();
+            }
+            (None, None) => {
+                self.open_tab("about:blank".to_owned(), InsertPosition::End, true);
+            }
+        }
+        // SAFETY: 유효한 창 핸들. 타이머는 Drop 에서 해제한다.
+        unsafe { SetTimer(Some(self.hwnd), MEMORY_TIMER_ID, MEMORY_INTERVAL_MS, None) };
+        self.update_memory();
+    }
+
+    // ── 세션 복구 ──────────────────────────────────────────────────────
+
+    /// 지난 세션의 탭을 엔진 없이(언로드 상태) 추가한다. 선택될 때 저장된 URL 을 불러오므로
+    /// 탭이 많아도 시작이 빠르고 메모리를 쓰지 않는다. 되살린 활성 탭을 돌려준다.
+    fn restore_session(&mut self) -> Option<TabId> {
+        let path = self.session_file.as_ref()?;
+        let session = match Session::load(path) {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!("세션 파일을 읽을 수 없습니다 ({}): {e}", path.display());
+                return None;
+            }
+        };
+        let now = Instant::now();
+        let mut active = None;
+        for (index, tab) in session.tabs.iter().enumerate() {
+            let id = self.tabs.restore(tab.url.clone(), tab.title.clone(), now);
+            self.engines
+                .insert(id, EngineEntry::new(EngineSlot::Unloaded));
+            if session.active == Some(index) {
+                active = Some(id);
+            }
+        }
+        if !session.is_empty() {
+            tracing::info!(
+                "세션 복원: 탭 {}개 (활성 탭 위치 {:?})",
+                session.tabs.len(),
+                session.active
+            );
+        }
+        active
+    }
+
+    /// 열린 탭 목록을 세션 파일에 쓴다. 내용이 그대로면 쓰지 않는다.
+    /// 주기적으로(메모리 타이머) 그리고 종료할 때 호출한다.
+    fn save_session(&mut self) {
+        let Some(path) = &self.session_file else {
+            return;
+        };
+        let active_index = self.tabs.active_id().and_then(|id| self.tabs.index_of(id));
+        let session =
+            Session::capture(self.tabs.iter().map(|t| (t.url(), t.title())), active_index);
+        let text = session.to_text();
+        if self.saved_session.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        match session.save(path) {
+            Ok(()) => tracing::debug!("세션 저장: 탭 {}개", session.tabs.len()),
+            // 같은 내용으로 계속 실패하며 로그가 쌓이지 않게, 실패해도 저장한 것으로 기록한다.
+            Err(e) => tracing::warn!("세션 저장 실패 ({}): {e}", path.display()),
+        }
+        self.saved_session = Some(text);
+    }
+
+    /// WebView2 환경 생성을 요청한다. 결과는 `AppEvent::EnvironmentReady` 로 온다.
+    fn create_environment(&mut self) {
+        self.env = EnvState::Creating;
         let config = EnvironmentConfig {
             user_data_folder: self.user_data_folder.clone(),
             additional_browser_arguments: None,
@@ -230,12 +356,104 @@ impl App {
         if let Err(e) = Environment::create_async(&config, |result| {
             post_event(AppEvent::EnvironmentReady(result));
         }) {
-            self.fail_environment(e);
+            self.on_environment_failed(e);
         }
-        self.open_tab(start_url.to_owned(), InsertPosition::End, true);
-        // SAFETY: 유효한 창 핸들. 타이머는 Drop 에서 해제한다.
-        unsafe { SetTimer(Some(self.hwnd), MEMORY_TIMER_ID, MEMORY_INTERVAL_MS, None) };
-        self.update_memory();
+    }
+
+    fn on_environment_ready(&mut self, env: Environment) {
+        tracing::info!("WebView2 환경 준비 완료");
+        self.env = EnvState::Ready(env);
+        if self.recovery.take().is_some() {
+            tracing::info!("브라우저 엔진 복구 완료 (세대 {})", self.engine_generation);
+            // 곧 이어지는 페이지 로드가 상태 표시줄을 지우므로, 로드가 끝난 뒤 보여 준다.
+            self.pending_notice = Some(
+                "브라우저 엔진이 종료되어 다시 시작했습니다. 다른 탭은 선택할 때 다시 불러옵니다."
+                    .to_owned(),
+            );
+        }
+        let waiting: Vec<TabId> = self
+            .tabs
+            .ids()
+            .into_iter()
+            .filter(|id| {
+                self.engines
+                    .get(id)
+                    .is_some_and(|e| matches!(e.slot, EngineSlot::WaitingEnvironment))
+            })
+            .collect();
+        for id in waiting {
+            self.spawn_engine(id);
+        }
+    }
+
+    fn on_environment_failed(&mut self, e: EngineError) {
+        match self.recovery {
+            // 복구 중이면 이전 브라우저 프로세스가 프로필 폴더를 아직 놓지 않았을 수 있으므로 잠시 뒤 다시 시도한다.
+            Some(attempt) if attempt < RECOVERY_MAX_RETRIES => {
+                self.recovery = Some(attempt + 1);
+                tracing::warn!(
+                    "WebView2 환경 재생성 실패 ({e}), {RECOVERY_RETRY_MS}ms 뒤 다시 시도 ({}/{RECOVERY_MAX_RETRIES})",
+                    attempt + 1
+                );
+                // SAFETY: 유효한 창 핸들. WM_TIMER 에서 해제한다.
+                unsafe { SetTimer(Some(self.hwnd), RECOVERY_TIMER_ID, RECOVERY_RETRY_MS, None) };
+            }
+            _ => {
+                self.recovery = None;
+                self.fail_environment(e);
+            }
+        }
+    }
+
+    /// WebView2 브라우저 프로세스가 끝났다: 이 환경의 모든 WebView 가 더는 동작하지 않는다.
+    /// 환경을 다시 만들고 활성 탭만 다시 불러온다. 백그라운드 탭은 언로드 상태로 두어 선택할 때 불러온다.
+    /// 모든 탭이 같은 사건을 각각 알리므로, 이미 복구 중이면 무시한다.
+    fn on_browser_process_exited(&mut self) {
+        if !matches!(self.env, EnvState::Ready(_)) {
+            return;
+        }
+        let now = Instant::now();
+        self.engine_restarts
+            .retain(|t| now.saturating_duration_since(*t) < RESTART_WINDOW);
+        let give_up = self.engine_restarts.len() >= RESTART_LIMIT;
+        self.engine_restarts.push(now);
+        // 이전 세대의 WebView 가 늦게 보내는 이벤트와 생성 완료는 버린다.
+        self.engine_generation += 1;
+        let active = self.tabs.engines_lost();
+        self.mcp_on_engines_lost();
+        // 죽은 WebView 를 해제한다 (핸들러 해제/Close 가 실패해도 기록만 한다).
+        for (&id, entry) in self.engines.iter_mut() {
+            let slot = if give_up {
+                EngineSlot::Failed
+            } else if Some(id) == active {
+                EngineSlot::WaitingEnvironment
+            } else {
+                EngineSlot::Unloaded
+            };
+            *entry = EngineEntry::new(slot);
+        }
+        if give_up {
+            tracing::error!(
+                "WebView2 브라우저 프로세스가 {}초 안에 {}번 넘게 종료되어 자동 복구를 멈춥니다",
+                RESTART_WINDOW.as_secs(),
+                RESTART_LIMIT
+            );
+            self.env = EnvState::Failed;
+            self.set_status(
+                "브라우저 엔진이 계속 종료되어 자동 복구를 멈췄습니다. 프로그램을 다시 시작해 주세요.",
+            );
+        } else {
+            tracing::warn!(
+                "WebView2 브라우저 프로세스 종료: 환경을 다시 만듭니다 (세대 {}, 활성 탭 {active:?})",
+                self.engine_generation
+            );
+            self.recovery = Some(0);
+            self.env = EnvState::Creating; // 이전 환경을 해제한다
+            self.create_environment();
+            self.set_status("브라우저 엔진이 종료되어 다시 시작하는 중…");
+        }
+        self.rebuild_tab_strip();
+        self.update_toolbar();
     }
 
     fn fail_environment(&mut self, e: EngineError) {
@@ -256,26 +474,23 @@ impl App {
 
     pub fn handle_event(&mut self, event: AppEvent) {
         match event {
-            AppEvent::EnvironmentReady(Ok(env)) => {
-                tracing::info!("WebView2 환경 준비 완료");
-                self.env = EnvState::Ready(env);
-                let waiting: Vec<TabId> = self
-                    .tabs
-                    .ids()
-                    .into_iter()
-                    .filter(|id| {
-                        self.engines
-                            .get(id)
-                            .is_some_and(|e| matches!(e.slot, EngineSlot::WaitingEnvironment))
-                    })
-                    .collect();
-                for id in waiting {
-                    self.spawn_engine(id);
+            AppEvent::EnvironmentReady(Ok(env)) => self.on_environment_ready(env),
+            AppEvent::EnvironmentReady(Err(e)) => self.on_environment_failed(e),
+            AppEvent::EngineReady(id, generation, result) => {
+                if generation == self.engine_generation {
+                    self.on_engine_ready(id, result);
+                } else {
+                    // 죽은 환경에서 만든 WebView: 여기서 drop 된다.
+                    tracing::debug!("{id} 이전 엔진 세대({generation})의 WebView 를 버립니다");
                 }
             }
-            AppEvent::EnvironmentReady(Err(e)) => self.fail_environment(e),
-            AppEvent::EngineReady(id, result) => self.on_engine_ready(id, result),
-            AppEvent::Engine(id, event) => self.on_engine_event(id, event),
+            AppEvent::Engine(id, generation, event) => {
+                if generation == self.engine_generation {
+                    self.on_engine_event(id, event);
+                } else {
+                    tracing::trace!("{id} 이전 엔진 세대({generation})의 이벤트 무시: {event:?}");
+                }
+            }
             AppEvent::SuspendDone(id, result) => self.on_suspend_done(id, result),
             AppEvent::FormCheckDone(id, target, result) => {
                 self.on_form_check_done(id, target, result);
@@ -375,8 +590,23 @@ impl App {
                 self.drain_mcp();
                 Some(LRESULT(0))
             }
+            WM_APP_THEME => {
+                self.refresh_theme();
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == RECOVERY_TIMER_ID => {
+                // SAFETY: on_environment_failed() 에서 설정한 한 번짜리 타이머.
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), RECOVERY_TIMER_ID);
+                }
+                if self.recovery.is_some() {
+                    self.create_environment();
+                }
+                Some(LRESULT(0))
+            }
             WM_TIMER if wparam.0 == MEMORY_TIMER_ID => {
                 self.run_power_policy();
+                self.save_session();
                 // 깨우는 메시지를 놓친 경우의 보완과 시간 초과 정리.
                 self.drain_mcp();
                 if !self.minimized {
@@ -385,6 +615,16 @@ impl App {
                 Some(LRESULT(0))
             }
             _ => None,
+        }
+    }
+
+    /// Windows 테마 설정이 바뀌었을 때 다시 확인하고, 달라졌으면 적용한다.
+    fn refresh_theme(&mut self) {
+        let dark = theme::resolve(self.theme);
+        if dark != self.dark {
+            self.dark = dark;
+            theme::apply(self.hwnd, &self.controls, dark);
+            tracing::info!("테마 변경: {}", if dark { "어둡게" } else { "밝게" });
         }
     }
 
@@ -443,8 +683,9 @@ impl App {
         let EnvState::Ready(env) = &self.env else {
             return;
         };
+        let generation = self.engine_generation;
         let callbacks = TabCallbacks {
-            on_event: Rc::new(move |event| post_event(AppEvent::Engine(id, event))),
+            on_event: Rc::new(move |event| post_event(AppEvent::Engine(id, generation, event))),
             on_accelerator: Rc::new(|chord| match command_for_chord(chord) {
                 Some(cmd) => {
                     post_event(AppEvent::Command(cmd));
@@ -454,7 +695,7 @@ impl App {
             }),
         };
         let result = env.create_tab_async(self.hwnd, callbacks, move |result| {
-            post_event(AppEvent::EngineReady(id, result));
+            post_event(AppEvent::EngineReady(id, generation, result));
         });
         let slot = match result {
             Ok(()) => EngineSlot::Creating,
@@ -484,6 +725,12 @@ impl App {
         }
         match result {
             Ok(webview) => {
+                if self.theme != theme::Preference::System {
+                    // 테마를 직접 골랐으면 페이지의 prefers-color-scheme 도 맞춘다 (프로필 단위 설정).
+                    if let Err(e) = webview.set_color_scheme(self.theme.color_scheme()) {
+                        tracing::debug!("{id} 색 구성 설정 실패: {e}");
+                    }
+                }
                 entry.slot = EngineSlot::Ready(webview);
                 self.sync_engine(id);
                 let url = self
@@ -573,7 +820,7 @@ impl App {
                 if is_active {
                     self.update_toolbar();
                     let message = if success {
-                        String::new()
+                        self.pending_notice.take().unwrap_or_default()
                     } else {
                         describe_web_error(web_error_status)
                             .map(|d| format!("{d} (오류 코드 {web_error_status})"))
@@ -602,6 +849,10 @@ impl App {
                     self.set_status("보안 정책에 따라 새 창 요청을 차단했습니다");
                 }
             }
+            EngineEvent::ProcessFailed(ProcessFailure::BrowserExited) => {
+                tracing::warn!("{id} WebView2 브라우저 프로세스 종료 알림");
+                self.on_browser_process_exited();
+            }
             EngineEvent::ProcessFailed(kind) => {
                 tracing::warn!("{id} WebView2 프로세스 오류: {kind:?}");
                 // 로드 중 프로세스가 죽으면 NavigationCompleted 가 오지 않을 수 있다.
@@ -614,16 +865,15 @@ impl App {
                     }
                 }
                 let message = match kind {
-                    ProcessFailure::BrowserExited => {
-                        "WebView2 브라우저 프로세스가 종료되었습니다. 프로그램을 다시 시작해 주세요."
-                    }
+                    // 위에서 복구로 처리한다.
+                    ProcessFailure::BrowserExited => "",
                     ProcessFailure::RenderExited | ProcessFailure::FrameRenderExited => {
                         "페이지 프로세스가 종료되었습니다. 새로고침(F5)해 주세요."
                     }
                     ProcessFailure::RenderUnresponsive => "페이지가 응답하지 않습니다.",
                     ProcessFailure::GpuExited | ProcessFailure::Other(_) => "",
                 };
-                if !message.is_empty() && (is_active || kind == ProcessFailure::BrowserExited) {
+                if !message.is_empty() && is_active {
                     self.set_status(message);
                 }
             }
@@ -1071,6 +1321,7 @@ impl App {
         self.update_toolbar();
         self.update_window_title();
         self.set_status("");
+        self.pending_notice = None; // 다른 탭의 로드에 붙지 않게 한다
         self.focus_content_or_address();
     }
 
@@ -1207,9 +1458,12 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
+        // 창을 닫을 때의 탭 목록을 남긴다 (마지막 탭을 닫아 종료했으면 빈 세션).
+        self.save_session();
         // SAFETY: start() 에서 설정한 타이머. 창이 이미 파괴 중이어도 호출은 안전하다.
         unsafe {
             let _ = KillTimer(Some(self.hwnd), MEMORY_TIMER_ID);
+            let _ = KillTimer(Some(self.hwnd), RECOVERY_TIMER_ID);
         }
         // 모든 WebView 를 환경보다 먼저 해제한다 (핸들러 해제 → 컨트롤러 Close).
         let count = self.engines.len();

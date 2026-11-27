@@ -51,6 +51,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "noah-setup"
+version = "0.1.0"
+dependencies = [
+ "noah-webview2",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "noah-webview2"
 version = "0.1.0"
 dependencies = [

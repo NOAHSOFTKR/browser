@@ -9,12 +9,14 @@
 //! - [`address`]: 주소창 입력 → URL 또는 검색 URL 변환 (위험 스킴 차단)
 //! - [`memory`]: 프로세스별 메모리 샘플 집계
 //! - [`profile`]: 프로필 이름 검증과 데이터 경로 계산
+//! - [`session`]: 열린 탭 목록 저장/복원 (세션 복구)
 //! - [`input`]: 엔진/UI 공용 키 입력 표현
 
 pub mod address;
 pub mod input;
 pub mod memory;
 pub mod profile;
+pub mod session;
 pub mod tab;
 pub mod tabs;
 

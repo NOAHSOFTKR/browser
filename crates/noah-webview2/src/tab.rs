@@ -7,12 +7,14 @@ use webview2_com::{
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_19, ICoreWebView2_3, ICoreWebView2_4,
-        ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        ICoreWebView2, ICoreWebView2Controller, ICoreWebView2_13, ICoreWebView2_19,
+        ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
         COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP,
         COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
-        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
@@ -53,6 +55,15 @@ pub enum EngineEvent {
     AudioPlayingChanged(bool),
     /// 이 탭에서 시작한 다운로드 중 진행 중인 것이 있는지가 바뀜.
     DownloadsChanged(bool),
+}
+
+/// 웹페이지의 `prefers-color-scheme` 값.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorScheme {
+    /// Windows 앱 모드 설정을 따른다 (WebView2 기본값).
+    Auto,
+    Light,
+    Dark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,6 +510,23 @@ impl WebViewTab {
         };
         // SAFETY: 단순 COM setter.
         unsafe { webview19.SetMemoryUsageTargetLevel(level) }?;
+        Ok(true)
+    }
+
+    /// 웹페이지에 알릴 선호 색 구성 (`prefers-color-scheme`, ICoreWebView2_13 의 프로필 설정).
+    /// 프로필 단위 설정이라 같은 User Data Folder 를 쓰는 모든 탭에 적용된다.
+    /// 지원하지 않는 Runtime 이면 `Ok(false)`.
+    pub fn set_color_scheme(&self, scheme: ColorScheme) -> Result<bool> {
+        let Ok(webview13) = self.webview.cast::<ICoreWebView2_13>() else {
+            return Ok(false);
+        };
+        let value = match scheme {
+            ColorScheme::Auto => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+            ColorScheme::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+            ColorScheme::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        };
+        // SAFETY: 단순 COM getter/setter.
+        unsafe { webview13.Profile()?.SetPreferredColorScheme(value) }?;
         Ok(true)
     }
 

@@ -441,6 +441,16 @@ impl App {
         self.mcp_complete(|p| p.tab == id, Err("The tab was closed".to_owned()));
     }
 
+    /// 브라우저 엔진 프로세스가 끝나 모든 WebView 를 잃었다. 기다리던 결과는 오지 않으므로 바로 끝낸다.
+    pub(super) fn mcp_on_engines_lost(&mut self) {
+        self.mcp_complete(
+            |_| true,
+            Err("The browser engine process exited and is being restarted. \
+                 The page was reloaded; retry the call."
+                .to_owned()),
+        );
+    }
+
     fn mcp_complete(&mut self, matches: impl Fn(&Pending) -> bool, result: McpResult) {
         let Some(mcp) = self.mcp.as_mut() else { return };
         if !mcp.pending.iter().any(&matches) {

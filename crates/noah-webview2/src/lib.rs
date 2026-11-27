@@ -25,7 +25,9 @@ mod tab;
 pub use environment::{runtime_version, Environment, EnvironmentConfig};
 pub use error::{EngineError, Result};
 pub use process::{own_process_sample, process_sample};
-pub use tab::{describe_web_error, EngineEvent, ProcessFailure, TabCallbacks, WebViewTab};
+pub use tab::{
+    describe_web_error, ColorScheme, EngineEvent, ProcessFailure, TabCallbacks, WebViewTab,
+};
 
 /// 엔진 좌표계의 사각형 (부모 창 클라이언트 좌표, 물리 픽셀).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

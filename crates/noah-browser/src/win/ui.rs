@@ -284,15 +284,20 @@ impl Controls {
         for hwnd in [self.tab_strip, self.address, self.status] {
             set(hwnd, fonts.ui);
         }
-        for hwnd in [
+        for hwnd in self.buttons() {
+            set(hwnd, fonts.icon);
+        }
+    }
+
+    /// 툴바 버튼 (아이콘 글리프 버튼).
+    pub fn buttons(&self) -> [HWND; 5] {
+        [
             self.back,
             self.forward,
             self.reload,
             self.new_tab,
             self.close_tab,
-        ] {
-            set(hwnd, fonts.icon);
-        }
+        ]
     }
 
     /// 컨트롤을 배치하고 WebView 가 들어갈 영역을 돌려준다.

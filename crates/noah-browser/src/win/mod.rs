@@ -9,6 +9,7 @@
 
 mod app;
 mod mcp_bridge;
+mod theme;
 mod ui;
 
 use std::cell::{Cell, RefCell};
@@ -55,12 +56,17 @@ pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const WM_APP_RELAYOUT: u32 = WM_APP + 2;
 /// MCP 스레드가 도구 호출을 채널에 넣었다는 신호.
 pub const WM_APP_MCP: u32 = WM_APP + 3;
+/// Windows 테마(앱 모드, 고대비) 설정이 바뀌었으니 다시 확인하라는 신호.
+pub const WM_APP_THEME: u32 = WM_APP + 4;
 
 /// UI 스레드로 전달되는 비동기 이벤트.
 pub enum AppEvent {
     EnvironmentReady(Result<Environment, EngineError>),
-    EngineReady(TabId, Result<WebViewTab, EngineError>),
-    Engine(TabId, EngineEvent),
+    /// WebView 생성 완료. 두 번째 값은 요청할 때의 엔진 세대 (`App::engine_generation`).
+    EngineReady(TabId, u64, Result<WebViewTab, EngineError>),
+    /// 엔진 이벤트. 두 번째 값은 그 WebView 를 만든 엔진 세대로, 브라우저 프로세스가 죽은 뒤
+    /// 이전 세대의 WebView 가 늦게 보낸 이벤트를 걸러 내는 데 쓴다.
+    Engine(TabId, u64, EngineEvent),
     /// `TrySuspend` 완료. `Ok(false)` 는 Runtime 이 절전을 거부했음을 뜻한다.
     SuspendDone(TabId, Result<bool, EngineError>),
     /// 폼 입력 검사 완료. 두 번째 값은 검사 후 전환하려던 상태, 결과는 스크립트의 JSON 값.
@@ -128,7 +134,12 @@ pub fn run() -> i32 {
             tracing::info!("정상 종료");
             0
         }
-        Err(message) => {
+        Err(StartupError::RuntimeMissing) => {
+            tracing::error!("시작 실패: WebView2 Runtime 없음");
+            offer_runtime_install();
+            1
+        }
+        Err(StartupError::Failed(message)) => {
             tracing::error!("시작 실패: {message}");
             show_error(None, &message);
             1
@@ -136,7 +147,59 @@ pub fn run() -> i32 {
     }
 }
 
-fn run_inner(local_app_data: Option<PathBuf>) -> Result<(), String> {
+/// 시작 실패 이유.
+enum StartupError {
+    /// WebView2 Runtime 이 없다: 설치 안내로 연결한다.
+    RuntimeMissing,
+    Failed(String),
+}
+
+impl From<String> for StartupError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for StartupError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
+/// WebView2 Runtime 공식 배포 페이지.
+const WEBVIEW2_DOWNLOAD_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+
+/// Runtime 이 없을 때: 설치 페이지를 열지 묻는다.
+fn offer_runtime_install() {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_YESNO, SW_SHOWNORMAL};
+    let message = format!(
+        "{APP_NAME} 를 실행하려면 Microsoft Edge WebView2 Runtime 이 필요합니다.\n\n\
+         지금 Microsoft 의 설치 페이지를 열까요?\n\
+         (설치 프로그램 noah-browser-setup.exe 로 설치하면 Runtime 도 함께 설치됩니다.)"
+    );
+    // SAFETY: 모달 메시지 상자와 기본 브라우저로 URL 열기. 문자열은 호출 동안 유효하다.
+    unsafe {
+        let answer = MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(APP_NAME),
+            MB_YESNO | MB_ICONERROR,
+        );
+        if answer == IDYES {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(WEBVIEW2_DOWNLOAD_PAGE),
+                windows::core::PCWSTR::null(),
+                windows::core::PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+fn run_inner(local_app_data: Option<PathBuf>) -> Result<(), StartupError> {
     // SAFETY: UI 스레드에서 한 번 STA 로 초기화하고, 종료 시 모든 COM 객체를 해제한 뒤 해제한다.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
         .ok()
@@ -151,7 +214,7 @@ fn run_inner(local_app_data: Option<PathBuf>) -> Result<(), String> {
     result
 }
 
-fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
+fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), StartupError> {
     // 실패해도 치명적이지 않다 (이미 매니페스트 등으로 설정된 경우 ACCESS_DENIED).
     // SAFETY: 프로세스 시작 시 창 생성 전에 한 번 호출한다.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -167,7 +230,8 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
 
     match noah_webview2::runtime_version() {
         Ok(v) => tracing::info!("WebView2 Runtime {v}"),
-        Err(e) => return Err(e.to_string()),
+        Err(EngineError::RuntimeNotFound) => return Err(StartupError::RuntimeMissing),
+        Err(e) => return Err(e.to_string().into()),
     }
 
     let base = local_app_data.ok_or("LocalAppData 경로를 확인할 수 없습니다")?;
@@ -180,19 +244,26 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
         )
     })?;
     tracing::info!("User Data Folder: {}", user_data_folder.display());
+    // 세션 복구: 기본으로 켜져 있고 NOAH_RESTORE_SESSION=0 이면 저장도 복원도 하지 않는다.
+    let session_file = if session_restore_enabled() {
+        profile::session_file(&base, profile::DEFAULT_PROFILE).ok()
+    } else {
+        tracing::info!("세션 복구 꺼짐 (NOAH_RESTORE_SESSION=0)");
+        None
+    };
 
     let hwnd = create_main_window().map_err(|e| format!("창을 만들 수 없습니다: {e}"))?;
     MAIN_HWND.set(hwnd);
 
-    let app = app::App::new(hwnd, user_data_folder).map_err(|e| format!("UI 초기화 실패: {e}"))?;
+    let app = app::App::new(hwnd, user_data_folder, session_file)
+        .map_err(|e| format!("UI 초기화 실패: {e}"))?;
     ADDRESS_HWND.set(app.address_hwnd());
     APP.with(|a| *a.borrow_mut() = Some(app));
 
     // 옵션이 아닌 첫 인자를 시작 URL 로 사용한다 (주소창 입력과 같은 검증을 거친다).
     let args = Args::parse(std::env::args().skip(1));
-    let start_url = args
-        .start
-        .and_then(
+    let start_url =
+        args.start.and_then(
             |arg| match address::resolve(&arg, address::DEFAULT_SEARCH_TEMPLATE) {
                 Ok(url) => Some(url),
                 Err(e) => {
@@ -200,10 +271,9 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
                     None
                 }
             },
-        )
-        .unwrap_or_else(|| "about:blank".to_owned());
+        );
 
-    with_app(|app| app.start(&start_url));
+    with_app(|app| app.start(start_url));
     if args.mcp {
         let config = noah_mcp::Config {
             allow_evaluate: args.mcp_allow_evaluate,
@@ -223,7 +293,12 @@ fn run_ui(local_app_data: Option<PathBuf>) -> Result<(), String> {
     }
     flush_dialog();
 
-    message_loop()
+    Ok(message_loop()?)
+}
+
+/// 세션 복구 사용 여부. 환경 변수 `NOAH_RESTORE_SESSION=0` 이면 끈다 (테스트, 키오스크 등).
+fn session_restore_enabled() -> bool {
+    std::env::var("NOAH_RESTORE_SESSION").map_or(true, |v| v.trim() != "0")
 }
 
 /// 명령줄 인자.
@@ -432,6 +507,18 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         return LRESULT(0);
     }
 
+    // 테마 색 칠하기는 앱 상태를 빌리지 않는다 (재진입 중에도 밝은 기본 배경이 비치지 않게).
+    if let Some(r) = theme::handle_main_message(hwnd, msg, wparam) {
+        return r;
+    }
+    if theme::is_change_notification(msg, lparam) {
+        // lParam 문자열은 이 호출 동안만 유효하므로 여기서 판별하고, 적용은 나중에 한다.
+        // SAFETY: 유효한 창 핸들.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_THEME, WPARAM(0), LPARAM(0));
+        }
+    }
+
     let result = APP.with(|cell| match cell.try_borrow_mut() {
         Ok(mut guard) => match guard.as_mut() {
             Some(app) => app.handle_message(msg, wparam, lparam),
@@ -439,10 +526,10 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         },
         Err(_) => {
             // 재진입: 레이아웃 관련 메시지는 나중에 다시 처리하도록 게시한다.
-            if msg == WM_APP_MCP {
+            if msg == WM_APP_MCP || msg == WM_APP_THEME {
                 // SAFETY: 유효한 창 핸들.
                 unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_APP_MCP, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
                 }
             }
             if msg == windows::Win32::UI::WindowsAndMessaging::WM_SIZE || msg == WM_APP_RELAYOUT {

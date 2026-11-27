@@ -114,6 +114,19 @@
 | URL, 제목 | 스크롤 위치, 폼 입력값, JS 실행 상태, `sessionStorage`, 뒤로/앞으로 기록 |
 | 영속 쿠키, `localStorage`, IndexedDB (UDF 에 남음) | 브라우저 프로세스가 재시작된 경우 세션 쿠키 |
 
+### 브라우저 프로세스 종료 시 복구
+
+WebView2 브라우저 프로세스가 끝나면 같은 환경의 모든 WebView 가 `ProcessFailed(BrowserExited)` 를 알린다. 앱은 첫 알림에서:
+
+1. 엔진 세대 번호를 올린다. 엔진 이벤트와 생성 완료에는 만든 시점의 세대가 붙어 있어, 죽은 WebView 가 늦게 보낸 이벤트는 버린다.
+2. `TabManager::engines_lost()` 로 백그라운드 탭을 UNLOADED 로 바꾼다. 페이지 상태는 이미 사라졌으므로 보호 조건(폼 입력,
+   다운로드)과 무관하며, 엔진에서 얻은 보호 조건은 지운다. 활성 탭은 ACTIVE 를 유지한다.
+3. 죽은 WebView 와 환경을 해제하고 환경을 다시 만든다. 준비되면 활성 탭만 저장된 URL 로 다시 만든다.
+   생성이 실패하면(이전 프로세스가 프로필 폴더를 아직 잡고 있는 경우 등) 1초 간격으로 3번까지 재시도한다.
+4. 기다리던 MCP 호출은 결과가 오지 않으므로 바로 오류로 끝낸다.
+
+2분 안에 3번 넘게 죽으면 반복을 막기 위해 자동 복구를 멈추고 상태 표시줄로 안내한다.
+
 ## 5. 메모리
 
 ### Phase 1 에서 적용한 것
@@ -151,11 +164,39 @@
 | UDF 공유/권한 문제 | 실행 파일 옆 기본 UDF 대신 `%LOCALAPPDATA%` 아래 사용자별 경로 |
 | 명령줄 URL | 주소창과 같은 규칙으로 검증 |
 | 탭 제목에 의한 UI 혼란 | 제목은 텍스트로만 표시, 탭 라벨의 `&` 이스케이프 |
+| 설치 프로그램이 내려받은 파일 실행 | Microsoft 고정 링크(HTTPS)에서 받은 WebView2 부트스트래퍼의 Authenticode 서명을 `WinVerifyTrust` 로 확인한 뒤에만 실행 |
+| 설치 프로그램 권한 상승 | `asInvoker` 매니페스트, 사용자 폴더와 HKCU 에만 씀. 제거는 설치한 파일만 지우고 폴더는 비어 있을 때만 삭제 |
 
 MCP 관련 보안 중 기본 비활성(`--mcp`), JS 실행 권한(`--mcp-allow-evaluate`), 호출 로그, 보호된 탭의 닫기 거부는 구현되었다. 도구별 사용자 승인과 탭/프로필 제한은 아직 없다 (ROADMAP 참고).
 웹페이지 텍스트는 AI 에게 전달할 때 항상 "신뢰할 수 없는 데이터"로 표시하고, MCP 정책 결정은 웹페이지 내용과 무관하게 Core 의 규칙으로만 내린다.
 
-## 7. unsafe 사용
+## 7. 테마 (밝게/어둡게)
+
+UI 를 Win32 네이티브 컨트롤로 그리므로, Windows 앱 모드(`HKCU\...\Themes\Personalize\AppsUseLightTheme`)를 직접 읽어 맞춘다
+([`win/theme.rs`](../crates/noah-browser/src/win/theme.rs)).
+
+| 부분 | 어두운 테마에서 |
+|---|---|
+| 제목 표시줄 | `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE)` (Windows 10 1809~1909 는 19번 속성으로 재시도) |
+| 툴바 버튼 | 시스템 비주얼 스타일 `DarkMode_Explorer` |
+| 주소창 | `DarkMode_CFD` 테두리 + `WM_CTLCOLOREDIT` 색 |
+| 탭 표시줄, 상태 표시줄 | 어두운 비주얼 스타일이 없어 서브클래스(`SetWindowSubclass`)의 `WM_PAINT` 에서 메모리 DC 에 직접 그림 |
+| 메인 창 배경(툴바 영역) | `WM_ERASEBKGND` |
+
+- 밝은 테마와 고대비 모드에서는 직접 그리지 않고 기존 시스템 그리기를 그대로 쓴다 (기존 모양과 접근성 유지).
+- 색은 UI 스레드의 thread-local 에 두어, 앱 상태를 빌리지 않고(재진입 중에도) 그린다. 설정 변경 알림
+  (`WM_SETTINGCHANGE` "ImmersiveColorSet", `WM_THEMECHANGED`, `WM_SYSCOLORCHANGE`)은 `WM_APP_THEME` 으로 미뤄 적용한다.
+- 웹페이지 색은 WebView2 기본값(Auto)이 Windows 설정을 따른다. `NOAH_THEME` 로 고정하면 프로필의 `PreferredColorScheme` 도 맞춘다.
+
+## 8. 배포 (설치 프로그램)
+
+`noah-setup` 크레이트가 `noah-browser-setup.exe` 를 만든다. 빌드 시 `NOAH_SETUP_PAYLOAD` 로 받은 `noah-browser.exe` 를
+`include_bytes!` 로 넣으므로 설치 파일 하나로 배포한다 (외부 설치 도구 없음, `cargo` 만으로 빌드·CI 가능).
+MSI/Inno Setup 대신 직접 만든 이유: 빌드 환경(로컬, self-hosted CI)에 별도 도구를 두지 않고, 하는 일이
+파일 2개 복사·바로 가기·HKCU 제거 정보·WebView2 부트스트래퍼 실행뿐이라 작게 유지할 수 있어서다.
+관리자 권한 설치(모든 사용자), 자동 업데이트, 코드 서명은 아직 없다.
+
+## 9. unsafe 사용
 
 `unsafe` 는 Win32/COM FFI 호출에만 쓰며, 각 블록에 `// SAFETY:` 로 근거를 적었다. Core 크레이트에는 `unsafe` 가 없다.
 주요 사례:
