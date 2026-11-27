@@ -67,7 +67,8 @@ jobs:
 
   linux:
     name: Linux (core tests, Windows cross-check)
-    runs-on: ubuntu-latest
+    # 조직의 self-hosted Linux 러너 (GitHub 호스트 러너는 계정 결제 한도에 막혀 시작되지 않는다)
+    runs-on: [self-hosted, linux]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
